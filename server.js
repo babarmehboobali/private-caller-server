@@ -1,0 +1,218 @@
+// Private Caller backend: callback bridge with caller ID withheld.
+//
+// Flow:
+//   App  -> POST /api/call {to, callback}
+//   Server dials leg A to `callback` (the user's own phone).
+//   Telnyx -> POST /webhooks/telnyx  call.answered (leg A)
+//   Server dials leg B to `to` with privacy:"id", linked + bridged to leg A on answer.
+//   Either side hangs up -> server hangs up the other.
+import http from "node:http";
+import crypto from "node:crypto";
+
+// Load secrets from a .env file in this folder if present (Hostinger / plain `node server.js`).
+// Running with `node --env-file=.env server.js` already set them, so a missing file is fine.
+try { process.loadEnvFile?.(); } catch { /* no .env file: use real environment variables */ }
+
+const env = process.env;
+const API = "https://api.telnyx.com/v2";
+const E164 = /^\+[1-9]\d{6,14}$/;
+const PORT = Number(env.PORT || 8080);
+const allowed = new Set((env.ALLOWED_CALLBACKS || "").split(",").map((s) => s.trim()).filter(Boolean));
+
+for (const k of ["TELNYX_API_KEY", "TELNYX_CONNECTION_ID", "TELNYX_NUMBER", "APP_TOKEN"]) {
+  if (!env[k]) { console.error(`Missing env ${k}`); process.exit(1); }
+}
+if (env.APP_TOKEN === "change-me" || env.APP_TOKEN.length < 24) {
+  console.error("APP_TOKEN is too weak. Use: openssl rand -hex 32"); process.exit(1);
+}
+if (allowed.size === 0) {
+  console.error("ALLOWED_CALLBACKS is empty. Add your own phone number(s) in E.164, e.g. +15551234567"); process.exit(1);
+}
+if (!env.TELNYX_PUBLIC_KEY) console.warn("WARNING: TELNYX_PUBLIC_KEY not set, webhooks are NOT verified.");
+
+const peers = new Map(); // call_control_id -> other leg's call_control_id
+
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+const unb64 = (s) => { try { return JSON.parse(Buffer.from(s || "", "base64").toString()); } catch { return null; } };
+
+async function telnyx(path, body) {
+  const r = await fetch(API + path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.TELNYX_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(json?.errors?.[0]?.detail || `Telnyx HTTP ${r.status}`);
+  return json.data;
+}
+
+async function telnyxGet(path) {
+  const r = await fetch(API + path, { headers: { Authorization: `Bearer ${env.TELNYX_API_KEY}` } });
+  const json = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(json?.errors?.[0]?.detail || `Telnyx HTTP ${r.status}`);
+  return json;
+}
+
+// Caller IDs the user may present: "private" or a number this Telnyx account OWNS.
+// Anything else is refused, so the app can never spoof someone else's number.
+let callerIdCache = { at: 0, list: [] };
+export async function ownedCallerIds(force = false) {
+  if (!force && Date.now() - callerIdCache.at < 5 * 60_000) return callerIdCache.list;
+  const json = await telnyxGet("/phone_numbers?page[size]=250&filter[status]=active");
+  const owned = (json.data || []).map((n) => n.phone_number);
+  // Numbers the user proved they own via a Telnyx SMS/call code (Verified Numbers).
+  const ver = await telnyxGet("/verified_numbers?page[size]=100").catch(() => ({ data: [] }));
+  const verified = (ver.data || []).filter((n) => n.verified_at).map((n) => n.phone_number);
+  const list = [...new Set([...owned, ...verified])].filter((n) => E164.test(n || ""));
+  callerIdCache = { at: Date.now(), list, verified: new Set(verified) };
+  return list;
+}
+
+const hangup = (id) => telnyx(`/calls/${id}/actions/hangup`, {}).catch(() => {});
+
+export function verifyTelnyx(rawBody, sigB64, ts, publicKeyB64, now = Date.now()) {
+  if (!sigB64 || !ts) return false;
+  if (Math.abs(now / 1000 - Number(ts)) > 300) return false; // replay window 5 min
+  const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(publicKeyB64, "base64")]);
+  const key = crypto.createPublicKey({ key: der, format: "der", type: "spki" });
+  return crypto.verify(null, Buffer.from(`${ts}|${rawBody}`), key, Buffer.from(sigB64, "base64"));
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+// Tiny per-IP rate limit: 10 call requests / minute.
+const hits = new Map();
+function limited(ip) {
+  const now = Date.now();
+  const list = (hits.get(ip) || []).filter((t) => now - t < 60_000);
+  list.push(now); hits.set(ip, list);
+  return list.length > 10;
+}
+
+async function startCall({ to, callback, caller_id = "private" }) {
+  if (!E164.test(to || "")) throw Object.assign(new Error("`to` must be E.164, e.g. +14155550123"), { status: 400 });
+  if (!E164.test(callback || "")) throw Object.assign(new Error("`callback` must be E.164"), { status: 400 });
+  if (allowed.size && !allowed.has(callback)) throw Object.assign(new Error("This callback number is not allowed"), { status: 403 });
+  if (caller_id !== "private" && !(await ownedCallerIds()).includes(caller_id)) {
+    throw Object.assign(new Error("Caller ID must be Private or a number you own on Telnyx"), { status: 403 });
+  }
+  const leg = await telnyx("/calls", {
+    connection_id: env.TELNYX_CONNECTION_ID,
+    to: callback,
+    from: env.TELNYX_NUMBER,
+    timeout_secs: 30,
+    client_state: b64({ role: "a", dest: to, cid: caller_id }),
+  });
+  console.log(`call started: ringing caller first, then ${to.slice(0, 4)}… as ${caller_id === "private" ? "Private Number" : caller_id}`);
+  return leg.call_control_id;
+}
+
+async function onEvent(evt) {
+  const type = evt?.data?.event_type;
+  const p = evt?.data?.payload || {};
+  const state = unb64(p.client_state);
+  const id = p.call_control_id;
+
+  if (type === "call.answered" && state?.role === "a" && !peers.has(id)) {
+    peers.set(id, null); // reserve so retries don't dial twice
+    try {
+      const isPrivate = !state.cid || state.cid === "private";
+      // Re-check ownership at dial time (the list is cached, numbers can be released).
+      if (!isPrivate && !(await ownedCallerIds()).includes(state.cid)) throw new Error("caller ID no longer owned");
+      const b = await telnyx("/calls", {
+        connection_id: env.TELNYX_CONNECTION_ID,
+        to: state.dest,
+        from: isPrivate ? env.TELNYX_NUMBER : state.cid, // must be a valid owned number even when hidden
+        privacy: isPrivate ? "id" : "none",              // "id" = withhold caller ID from the called party
+        link_to: id,
+        bridge_on_answer: true,
+        timeout_secs: 45,
+        client_state: b64({ role: "b" }),
+      });
+      peers.set(id, b.call_control_id);
+      peers.set(b.call_control_id, id);
+      console.log("caller answered; dialing destination");
+    } catch (e) {
+      console.error("Dial B failed:", e.message);
+      peers.delete(id);
+      await hangup(id);
+    }
+  } else if (type === "call.hangup") {
+    const other = peers.get(id);
+    peers.delete(id);
+    if (other) { peers.delete(other); await hangup(other); }
+  }
+}
+
+function send(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
+
+export const server = http.createServer(async (req, res) => {
+  let raw = "";
+  for await (const chunk of req) { raw += chunk; if (raw.length > 64_000) return send(res, 413, { error: "Too large" }); }
+
+  try {
+    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true });
+
+    if (req.method === "GET" && req.url === "/api/caller-ids") {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const owned = await ownedCallerIds(true);
+      return send(res, 200, {
+        caller_ids: [{ id: "private", label: "Private Number (hidden)" },
+          ...owned.map((n) => ({ id: n, label: callerIdCache.verified?.has(n) ? `${n} (verified)` : n }))],
+      });
+    }
+
+    // Prove ownership of your own number: Telnyx sends a code to it by SMS or call.
+    if (req.method === "POST" && (req.url === "/api/caller-ids/verify" || req.url === "/api/caller-ids/confirm")) {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      if (limited(req.socket.remoteAddress)) return send(res, 429, { error: "Too many requests" });
+      const body = JSON.parse(raw || "{}");
+      if (!E164.test(body.phone_number || "")) return send(res, 400, { error: "Number must be E.164, e.g. +923001234567" });
+      if (req.url.endsWith("/verify")) {
+        const method = body.method === "call" ? "call" : "sms";
+        await telnyx("/verified_numbers", { phone_number: body.phone_number, verification_method: method });
+        console.log(`verification code sent by ${method} to ${body.phone_number.slice(0, 4)}…`);
+        return send(res, 200, { ok: true });
+      }
+      if (!/^\d{3,10}$/.test(String(body.code || ""))) return send(res, 400, { error: "Enter the code you received" });
+      await telnyx(`/verified_numbers/${encodeURIComponent(body.phone_number)}/actions/verify`, { verification_code: String(body.code) });
+      callerIdCache.at = 0; // refresh list
+      console.log(`number verified: ${body.phone_number.slice(0, 4)}…`);
+      return send(res, 200, { ok: true });
+    }
+
+    if (req.method === "POST" && req.url === "/api/call") {
+      const auth = req.headers.authorization || "";
+      if (!safeEqual(auth, `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      if (limited(req.socket.remoteAddress)) return send(res, 429, { error: "Too many requests" });
+      const id = await startCall(JSON.parse(raw || "{}"));
+      return send(res, 200, { ok: true, call_control_id: id });
+    }
+
+    if (req.method === "POST" && req.url === "/webhooks/telnyx") {
+      if (env.TELNYX_PUBLIC_KEY &&
+          !verifyTelnyx(raw, req.headers["telnyx-signature-ed25519"], req.headers["telnyx-timestamp"], env.TELNYX_PUBLIC_KEY)) {
+        return send(res, 401, { error: "Bad signature" });
+      }
+      send(res, 200, { ok: true }); // ack fast, then act
+      return onEvent(JSON.parse(raw)).catch((e) => console.error("event error:", e.message));
+    }
+
+    send(res, 404, { error: "Not found" });
+  } catch (e) {
+    const telnyxMsg = !e.status && e.message && !/^(Unexpected|Cannot|TypeError)/.test(e.message) ? e.message.split(". ")[0] : null;
+    send(res, e.status || (telnyxMsg ? 502 : 500), { error: e.status ? e.message : telnyxMsg || "Server error" });
+    if (!e.status) console.error(e);
+  }
+});
+
+// Start listening unless a test sets NO_LISTEN (so the hosting platform just runs this file).
+if (!env.NO_LISTEN) {
+  server.listen(PORT, () => console.log(`Private Caller server on :${PORT}`));
+}
