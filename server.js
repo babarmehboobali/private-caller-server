@@ -178,6 +178,28 @@ async function onEvent(evt) {
   if (type) console.log(`[${state?.role || "?"}] ${type} (${secs(started.get(id))} after dial, webhook lag ${lag}s)` +
     (type === "call.hangup" ? ` cause=${p.hangup_cause} sip=${p.sip_hangup_cause || "-"} source=${p.hangup_source || "-"}` : ""));
 
+  // Incoming call to the Telnyx number: answer it, then forward it to your own phone.
+  // The forwarded call shows the original caller's number (Telnyx's default for transfers).
+  if (type === "call.initiated" && p.direction === "incoming") {
+    const forwardTo = env.FORWARD_TO || [...allowed][0];
+    if (!forwardTo || forwardTo === p.from) return hangup(id);
+    console.log(`incoming call from ${String(p.from || "unknown").slice(0, 4)}… forwarding to your phone`);
+    await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "in", fwd: forwardTo }) })
+      .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
+    return;
+  }
+  if (type === "call.answered" && state?.role === "in") {
+    try {
+      await telnyx(`/calls/${id}/actions/transfer`, { to: state.fwd, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) });
+    } catch (e) {
+      // Some routes refuse the caller's number as caller ID: retry showing your Telnyx number.
+      console.error("forward failed, retrying with Telnyx number:", e.message);
+      await telnyx(`/calls/${id}/actions/transfer`, { to: state.fwd, from: env.TELNYX_NUMBER, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) })
+        .catch((e2) => { console.error("forward failed:", e2.message); return hangup(id); });
+    }
+    return;
+  }
+
   if (type === "call.answered" && state?.role === "a" && !peers.has(id)) {
     peers.set(id, null); // reserve so retries don't dial twice
     try {
@@ -329,6 +351,13 @@ if (!env.NO_LISTEN) {
   const t0 = Date.now();
   telnyxGet("/phone_numbers?page[size]=1")
     .then(() => console.log(`Telnyx API reachable in ${secs(t0)}`))
+    .then(() => telnyxGet(`/phone_numbers?filter[phone_number]=${encodeURIComponent(env.TELNYX_NUMBER)}`))
+    .then((j) => {
+      const n = j?.data?.[0];
+      if (!n) return;
+      if (String(n.connection_id) === String(env.TELNYX_CONNECTION_ID)) console.log("incoming calls: number is linked to this app, forwarding is active");
+      else console.warn(`incoming calls: ${env.TELNYX_NUMBER} is not linked to this Call Control app (linked to ${n.connection_id || "nothing"}), so incoming calls won't reach this server`);
+    })
     .catch((e) => console.error(`Telnyx API check failed after ${secs(t0)}: ${e.message}`));
 
   // Render's free plan puts the server to sleep after 15 min with no traffic, and waking it
