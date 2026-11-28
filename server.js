@@ -239,4 +239,13 @@ if (!env.NO_LISTEN) {
   telnyxGet("/phone_numbers?page[size]=1")
     .then(() => console.log(`Telnyx API reachable in ${secs(t0)}`))
     .catch((e) => console.error(`Telnyx API check failed after ${secs(t0)}: ${e.message}`));
+
+  // Render's free plan puts the server to sleep after 15 min with no traffic, and waking it
+  // takes ~50s. That delay lands on the next call. Ping our own public URL every 10 min so it
+  // stays awake. Render sets RENDER_EXTERNAL_URL automatically; set KEEP_AWAKE=0 to turn this off.
+  const selfUrl = env.KEEP_AWAKE_URL || env.RENDER_EXTERNAL_URL;
+  if (selfUrl && env.KEEP_AWAKE !== "0") {
+    setInterval(() => fetch(`${selfUrl}/health`).catch(() => {}), 10 * 60_000).unref();
+    console.log(`keep-awake: pinging ${selfUrl}/health every 10 min`);
+  }
 }
