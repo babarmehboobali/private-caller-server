@@ -320,9 +320,11 @@ export async function setTelnyxWebhook(url) {
 if (!env.NO_LISTEN) {
   server.listen(PORT, env.HOST || undefined, () => console.log(`Private Caller server on :${PORT}`));
 
-  // PUBLIC_URL set (e.g. a Cloudflare tunnel address): point the Telnyx Call Control
-  // application's webhook at it, so a new tunnel address needs no change in the Telnyx portal.
-  if (env.PUBLIC_URL) setTelnyxWebhook(env.PUBLIC_URL.replace(/\/+$/, "") + "/webhooks/telnyx");
+  // Point the Telnyx Call Control application's webhook at this server, so the portal never needs
+  // editing: PUBLIC_URL (e.g. a Cloudflare tunnel) or, on Render, its fixed onrender.com address.
+  // The server that started last receives the call events. SET_WEBHOOK=0 turns this off.
+  const hookBase = env.PUBLIC_URL || env.RENDER_EXTERNAL_URL;
+  if (hookBase && env.SET_WEBHOOK !== "0") setTelnyxWebhook(hookBase.replace(/\/+$/, "") + "/webhooks/telnyx");
   // Startup check: how fast can this host reach Telnyx? Should be well under 1s.
   const t0 = Date.now();
   telnyxGet("/phone_numbers?page[size]=1")
