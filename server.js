@@ -233,12 +233,16 @@ export async function ensureAppCredential() {
   try {
     const cc = (await telnyxGet(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`)).data;
     const profile = cc?.outbound?.outbound_voice_profile_id;
-    if (profile && cred.connection_id) {
-      const conn = (await telnyxGet(`/credential_connections/${cred.connection_id}`)).data;
+    // Telephony credentials name their connection as resource_id "connection:<id>".
+    const connId = cred.connection_id || String(cred.resource_id || "").replace(/^connection:/, "");
+    if (!profile) console.warn("Call Control app has no outbound voice profile; internet calls from the app may fail");
+    else if (!connId) console.warn("could not find the app's connection id");
+    else {
+      const conn = (await telnyxGet(`/credential_connections/${connId}`)).data;
       if (conn?.outbound?.outbound_voice_profile_id !== profile) {
-        await telnyx(`/credential_connections/${cred.connection_id}`, { outbound: { outbound_voice_profile_id: profile } }, "PATCH");
+        await telnyx(`/credential_connections/${connId}`, { outbound: { outbound_voice_profile_id: profile } }, "PATCH");
         console.log("app connection can now place calls");
-      }
+      } else console.log("app connection is ready to place calls");
     }
   } catch (e) { console.warn("could not set the app's outbound profile:", e.message); }
   return appCred;
