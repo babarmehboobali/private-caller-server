@@ -137,6 +137,63 @@ async function startCall({ to, callback, caller_id = "private" }) {
   return leg.call_control_id;
 }
 
+// ---- In-app calling (Telnyx WebRTC) ----
+// The Android app logs in to Telnyx with a short-lived token the server creates, so it can ring
+// inside the app. One credential connection + one telephony credential are created on first use
+// and found again by name after a restart.
+const APP_CRED_NAME = "private-caller-app";
+let appCred = null; // { id, sip_username }
+
+async function telnyxText(path, body) {
+  const r = await fetch(API + path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.TELNYX_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`Telnyx HTTP ${r.status}: ${text.slice(0, 200)}`);
+  return text;
+}
+
+export async function ensureAppCredential() {
+  if (appCred) return appCred;
+  const found = await telnyxGet(`/telephony_credentials?filter[name]=${APP_CRED_NAME}&page[size]=1`);
+  let cred = found?.data?.[0];
+  if (!cred) {
+    const conns = await telnyxGet(`/credential_connections?filter[connection_name][contains]=${APP_CRED_NAME}&page[size]=1`);
+    let conn = conns?.data?.[0];
+    if (!conn) {
+      conn = await telnyx("/credential_connections", {
+        connection_name: APP_CRED_NAME,
+        user_name: "pcapp" + crypto.randomBytes(6).toString("hex"),
+        password: crypto.randomBytes(18).toString("base64url"),
+        sip_uri_calling_preference: "internal", // lets this account's calls reach the app by SIP address
+      });
+      console.log("created Telnyx credential connection for the app");
+    }
+    cred = await telnyx("/telephony_credentials", { connection_id: conn.id, name: APP_CRED_NAME });
+    console.log("created Telnyx app credential");
+  }
+  appCred = { id: cred.id, sip_username: cred.sip_username };
+  return appCred;
+}
+
+async function appLoginToken() {
+  const cred = await ensureAppCredential();
+  const token = (await telnyxText(`/telephony_credentials/${cred.id}/token`)).trim().replace(/^"|"$/g, "");
+  return { token, sip_username: cred.sip_username };
+}
+
+function forwardToPhone(id, fwd) {
+  return telnyx(`/calls/${id}/actions/transfer`, { to: fwd, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) })
+    .catch((e) => {
+      // Some routes refuse the caller's number as caller ID: retry showing your Telnyx number.
+      console.error("forward failed, retrying with Telnyx number:", e.message);
+      return telnyx(`/calls/${id}/actions/transfer`, { to: fwd, from: env.TELNYX_NUMBER, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) });
+    })
+    .catch((e) => { console.error("forward failed:", e.message); return hangup(id); });
+}
+
 // While the destination is being dialed, the caller would otherwise hear silence and hang up.
 // So: say "Connecting your call", then loop a ringing tone until the other side answers.
 // If it fails, tell the caller why before hanging up.
@@ -178,24 +235,43 @@ async function onEvent(evt) {
   if (type) console.log(`[${state?.role || "?"}] ${type} (${secs(started.get(id))} after dial, webhook lag ${lag}s)` +
     (type === "call.hangup" ? ` cause=${p.hangup_cause} sip=${p.sip_hangup_cause || "-"} source=${p.hangup_source || "-"}` : ""));
 
-  // Incoming call to the Telnyx number: answer it, then forward it to your own phone.
-  // The forwarded call shows the original caller's number (Telnyx's default for transfers).
+  // Incoming call to the Telnyx number: answer it, ring the Private Caller app first, and if the
+  // app doesn't pick up (offline, no answer) forward it to your own phone with the caller's number.
   if (type === "call.initiated" && p.direction === "incoming") {
     const forwardTo = env.FORWARD_TO || [...allowed][0];
     if (!forwardTo || forwardTo === p.from) return hangup(id);
-    console.log(`incoming call from ${String(p.from || "unknown").slice(0, 4)}… forwarding to your phone`);
-    await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "in", fwd: forwardTo }) })
+    console.log(`incoming call from ${String(p.from || "unknown").slice(0, 4)}…`);
+    await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "in", fwd: forwardTo, from: p.from || "" }) })
       .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
     return;
   }
-  if (type === "call.answered" && state?.role === "in") {
+  if (type === "call.answered" && state?.role === "in" && !peers.has(id)) {
+    peers.set(id, null);
     try {
-      await telnyx(`/calls/${id}/actions/transfer`, { to: state.fwd, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) });
+      if (env.RING_APP === "0") throw new Error("app ringing turned off");
+      const cred = await ensureAppCredential();
+      const caller = String(state.from || "Unknown").slice(0, 40);
+      const leg = await telnyx("/calls", {
+        connection_id: env.TELNYX_CONNECTION_ID,
+        to: `sip:${cred.sip_username}@sip.telnyx.com`,
+        from: env.TELNYX_NUMBER,
+        from_display_name: caller,
+        custom_headers: [{ name: "X-Caller", value: caller }],
+        link_to: id,
+        bridge_on_answer: true,
+        timeout_secs: 25,
+        client_state: b64({ role: "inapp", fwd: state.fwd }),
+      });
+      started.set(leg.call_control_id, Date.now());
+      peers.set(id, leg.call_control_id);
+      peers.set(leg.call_control_id, id);
+      waiting.add(id);
+      console.log("ringing the app");
+      await ringback(id).catch(() => {});
     } catch (e) {
-      // Some routes refuse the caller's number as caller ID: retry showing your Telnyx number.
-      console.error("forward failed, retrying with Telnyx number:", e.message);
-      await telnyx(`/calls/${id}/actions/transfer`, { to: state.fwd, from: env.TELNYX_NUMBER, timeout_secs: 30, client_state: b64({ role: "in-fwd" }) })
-        .catch((e2) => { console.error("forward failed:", e2.message); return hangup(id); });
+      console.error("can't ring the app, forwarding to phone:", e.message);
+      peers.delete(id);
+      await forwardToPhone(id, state.fwd);
     }
     return;
   }
@@ -233,7 +309,7 @@ async function onEvent(evt) {
   } else if (type === "call.speak.ended") {
     if (ending.delete(id)) await hangup(id);
     else if (waiting.has(id)) await ringback(id).catch((e) => console.error("ringback failed:", e.message));
-  } else if (type === "call.answered" && state?.role === "b") {
+  } else if (type === "call.answered" && (state?.role === "b" || state?.role === "inapp")) {
     const a = peers.get(id);
     if (a && waiting.delete(a)) await stopAudio(a); // bridged now: stop the ringing tone
   } else if (type === "call.hangup") {
@@ -244,7 +320,18 @@ async function onEvent(evt) {
     ending.delete(id);
     if (other) {
       peers.delete(other);
-      if (state?.role === "b" && waiting.delete(other)) {
+      if (state?.role === "inapp" && waiting.delete(other)) {
+        await stopAudio(other);
+        if (p.hangup_cause === "call_rejected" || p.hangup_cause === "user_busy") {
+          console.log("declined in the app");
+          ending.add(other);
+          await say(other, "The person you called is not available.").catch(() => { ending.delete(other); return hangup(other); });
+          setTimeout(() => { if (ending.delete(other)) hangup(other); }, 12_000).unref();
+        } else {
+          console.log(`app didn't answer (${p.hangup_cause}), forwarding to phone`);
+          await forwardToPhone(other, state.fwd);
+        }
+      } else if (state?.role === "b" && waiting.delete(other)) {
         // Destination never answered: tell the caller why, then hang up (with a fallback timer).
         ending.add(other);
         await stopAudio(other);
@@ -271,6 +358,11 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/ringback.wav") {
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
       return res.end(RINGBACK);
+    }
+
+    if (req.method === "GET" && req.url === "/api/voip-token") {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      return send(res, 200, await appLoginToken());
     }
 
     if (req.method === "GET" && req.url === "/api/caller-ids") {
