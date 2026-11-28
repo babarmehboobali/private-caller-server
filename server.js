@@ -22,7 +22,7 @@ net.setDefaultAutoSelectFamily?.(true);
 try { process.loadEnvFile?.(); } catch { /* no .env file: use real environment variables */ }
 
 const env = process.env;
-const API = "https://api.telnyx.com/v2";
+const API = env.TELNYX_API_BASE || "https://api.telnyx.com/v2"; // override only for tests
 const E164 = /^\+[1-9]\d{6,14}$/;
 const PORT = Number(env.PORT || 8080);
 const allowed = new Set((env.ALLOWED_CALLBACKS || "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -137,6 +137,37 @@ async function startCall({ to, callback, caller_id = "private" }) {
   return leg.call_control_id;
 }
 
+// While the destination is being dialed, the caller would otherwise hear silence and hang up.
+// So: say "Connecting your call", then loop a ringing tone until the other side answers.
+// If it fails, tell the caller why before hanging up.
+const waiting = new Set(); // A legs answered, destination not answered yet
+const ending = new Set();  // A legs hearing the "could not connect" message, hang up when it ends
+const publicBase = () => (env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || env.KEEP_AWAKE_URL || "").replace(/\/+$/, "");
+const aState = b64({ role: "a" });
+const say = (id, text) => telnyx(`/calls/${id}/actions/speak`, { payload: text, voice: "female", language: "en-US", client_state: aState });
+const stopAudio = (id) => telnyx(`/calls/${id}/actions/playback_stop`, {}).catch(() => {});
+function ringback(id) {
+  const base = publicBase();
+  if (!base) return Promise.resolve();
+  return telnyx(`/calls/${id}/actions/playback_start`, { audio_url: `${base}/ringback.wav`, loop: "infinity", client_state: aState });
+}
+function failText(cause) {
+  if (cause === "user_busy") return "The number you called is busy, or did not accept the call.";
+  if (cause === "timeout" || cause === "no_answer") return "There was no answer.";
+  return "Sorry, the call could not be connected.";
+}
+
+// Ringing tone, generated once: 400 Hz, 1 s on / 2 s off (the Pakistan pattern), 8 kHz 16-bit mono WAV.
+const RINGBACK = (() => {
+  const rate = 8000, n = rate * 3, data = Buffer.alloc(n * 2);
+  for (let i = 0; i < rate; i++) data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 400 * i) / rate) * 9000), i * 2);
+  const h = Buffer.alloc(44);
+  h.write("RIFF", 0); h.writeUInt32LE(36 + data.length, 4); h.write("WAVE", 8); h.write("fmt ", 12);
+  h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
+  h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write("data", 36); h.writeUInt32LE(data.length, 40);
+  return Buffer.concat([h, data]);
+})();
+
 async function onEvent(evt) {
   const type = evt?.data?.event_type;
   const p = evt?.data?.payload || {};
@@ -167,16 +198,40 @@ async function onEvent(evt) {
       peers.set(id, b.call_control_id);
       peers.set(b.call_control_id, id);
       console.log("caller answered; dialing destination");
+      waiting.add(id);
+      await say(id, "Connecting your call. Please wait.").catch((e) => {
+        console.error("speak failed:", e.message);
+        return ringback(id).catch((e2) => console.error("ringback failed:", e2.message));
+      });
     } catch (e) {
       console.error("Dial B failed:", e.message);
       peers.delete(id);
       await hangup(id);
     }
+  } else if (type === "call.speak.ended") {
+    if (ending.delete(id)) await hangup(id);
+    else if (waiting.has(id)) await ringback(id).catch((e) => console.error("ringback failed:", e.message));
+  } else if (type === "call.answered" && state?.role === "b") {
+    const a = peers.get(id);
+    if (a && waiting.delete(a)) await stopAudio(a); // bridged now: stop the ringing tone
   } else if (type === "call.hangup") {
     const other = peers.get(id);
     peers.delete(id);
     started.delete(id);
-    if (other) { peers.delete(other); await hangup(other); }
+    waiting.delete(id);
+    ending.delete(id);
+    if (other) {
+      peers.delete(other);
+      if (state?.role === "b" && waiting.delete(other)) {
+        // Destination never answered: tell the caller why, then hang up (with a fallback timer).
+        ending.add(other);
+        await stopAudio(other);
+        await say(other, failText(p.hangup_cause)).catch(() => { ending.delete(other); return hangup(other); });
+        setTimeout(() => { if (ending.delete(other)) hangup(other); }, 12_000).unref();
+      } else {
+        await hangup(other);
+      }
+    }
   }
 }
 
@@ -191,6 +246,10 @@ export const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true });
+    if (req.method === "GET" && req.url === "/ringback.wav") {
+      res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
+      return res.end(RINGBACK);
+    }
 
     if (req.method === "GET" && req.url === "/api/caller-ids") {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
