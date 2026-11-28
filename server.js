@@ -31,17 +31,21 @@ if (allowed.size === 0) {
 if (!env.TELNYX_PUBLIC_KEY) console.warn("WARNING: TELNYX_PUBLIC_KEY not set, webhooks are NOT verified.");
 
 const peers = new Map(); // call_control_id -> other leg's call_control_id
+const started = new Map(); // call_control_id -> ms when that leg was dialed (for timing logs)
+const secs = (t) => (t ? ((Date.now() - t) / 1000).toFixed(1) + "s" : "?");
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
 const unb64 = (s) => { try { return JSON.parse(Buffer.from(s || "", "base64").toString()); } catch { return null; } };
 
 async function telnyx(path, body) {
+  const t0 = Date.now();
   const r = await fetch(API + path, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.TELNYX_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const json = await r.json().catch(() => ({}));
+  if (Date.now() - t0 > 2000) console.warn(`slow Telnyx API ${path}: ${secs(t0)}`);
   if (!r.ok) throw new Error(json?.errors?.[0]?.detail || `Telnyx HTTP ${r.status}`);
   return json.data;
 }
@@ -106,6 +110,7 @@ async function startCall({ to, callback, caller_id = "private" }) {
     timeout_secs: 30,
     client_state: b64({ role: "a", dest: to, cid: caller_id }),
   });
+  started.set(leg.call_control_id, Date.now());
   console.log(`call started: ringing caller first, then ${to.slice(0, 4)}… as ${caller_id === "private" ? "Private Number" : caller_id}`);
   return leg.call_control_id;
 }
@@ -115,6 +120,10 @@ async function onEvent(evt) {
   const p = evt?.data?.payload || {};
   const state = unb64(p.client_state);
   const id = p.call_control_id;
+  // How late did Telnyx deliver this webhook? A big number here means the delay is the webhook, not the phone network.
+  const lag = evt?.data?.occurred_at ? ((Date.now() - Date.parse(evt.data.occurred_at)) / 1000).toFixed(1) : "?";
+  if (type) console.log(`[${state?.role || "?"}] ${type} (${secs(started.get(id))} after dial, webhook lag ${lag}s)` +
+    (type === "call.hangup" ? ` cause=${p.hangup_cause} sip=${p.sip_hangup_cause || "-"} source=${p.hangup_source || "-"}` : ""));
 
   if (type === "call.answered" && state?.role === "a" && !peers.has(id)) {
     peers.set(id, null); // reserve so retries don't dial twice
@@ -132,6 +141,7 @@ async function onEvent(evt) {
         timeout_secs: 45,
         client_state: b64({ role: "b" }),
       });
+      started.set(b.call_control_id, Date.now());
       peers.set(id, b.call_control_id);
       peers.set(b.call_control_id, id);
       console.log("caller answered; dialing destination");
@@ -143,6 +153,7 @@ async function onEvent(evt) {
   } else if (type === "call.hangup") {
     const other = peers.get(id);
     peers.delete(id);
+    started.delete(id);
     if (other) { peers.delete(other); await hangup(other); }
   }
 }
