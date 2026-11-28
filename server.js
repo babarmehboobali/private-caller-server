@@ -247,7 +247,8 @@ export async function ensureAppCredential() {
 async function appLoginToken() {
   const cred = await ensureAppCredential();
   const token = (await telnyxText(`/telephony_credentials/${cred.id}/token`)).trim().replace(/^"|"$/g, "");
-  return { token, sip_username: cred.sip_username };
+  // dial_number: the app places internet calls by calling this number (see X-Dial handling).
+  return { token, sip_username: cred.sip_username, dial_number: env.TELNYX_NUMBER };
 }
 
 function forwardToPhone(id, fwd) {
