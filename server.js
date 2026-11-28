@@ -96,7 +96,21 @@ function safeEqual(a, b) {
 }
 
 // Tiny per-IP rate limit: 10 call requests / minute.
+// Behind Render's proxy every request comes from the proxy's address, so use the client
+// address it forwards in X-Forwarded-For. Only trusted on Render or with TRUST_PROXY=1, since
+// anyone can send that header straight to a server with no proxy in front.
+const behindProxy = Boolean(env.RENDER || env.TRUST_PROXY === "1");
+function clientIp(req) {
+  const fwd = behindProxy && String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return fwd || req.socket.remoteAddress;
+}
+
 const hits = new Map();
+// Forget addresses with no requests in the last minute so the map can't grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, list] of hits) if (!list.some((t) => now - t < 60_000)) hits.delete(ip);
+}, 60_000).unref();
 function limited(ip) {
   const now = Date.now();
   const list = (hits.get(ip) || []).filter((t) => now - t < 60_000);
@@ -190,7 +204,7 @@ export const server = http.createServer(async (req, res) => {
     // Prove ownership of your own number: Telnyx sends a code to it by SMS or call.
     if (req.method === "POST" && (req.url === "/api/caller-ids/verify" || req.url === "/api/caller-ids/confirm")) {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
-      if (limited(req.socket.remoteAddress)) return send(res, 429, { error: "Too many requests" });
+      if (limited(clientIp(req))) return send(res, 429, { error: "Too many requests" });
       const body = JSON.parse(raw || "{}");
       if (!E164.test(body.phone_number || "")) return send(res, 400, { error: "Number must be E.164, e.g. +923001234567" });
       if (req.url.endsWith("/verify")) {
@@ -209,7 +223,7 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/api/call") {
       const auth = req.headers.authorization || "";
       if (!safeEqual(auth, `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
-      if (limited(req.socket.remoteAddress)) return send(res, 429, { error: "Too many requests" });
+      if (limited(clientIp(req))) return send(res, 429, { error: "Too many requests" });
       const id = await startCall(JSON.parse(raw || "{}"));
       return send(res, 200, { ok: true, call_control_id: id });
     }
