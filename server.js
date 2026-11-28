@@ -142,6 +142,7 @@ async function startCall({ to, callback, caller_id = "private" }) {
 // inside the app. One credential connection + one telephony credential are created on first use
 // and found again by name after a restart.
 const APP_CRED_NAME = "private-caller-app";
+let balanceCache = null; // { at, body }
 let appCred = null; // { id, sip_username }
 
 async function telnyxText(path, body) {
@@ -358,6 +359,19 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/ringback.wav") {
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
       return res.end(RINGBACK);
+    }
+
+    // Account balance for the app header (cached 60s so opening the app repeatedly stays cheap).
+    if (req.method === "GET" && req.url === "/api/balance") {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      if (!balanceCache || Date.now() - balanceCache.at > 60_000) {
+        const b = (await telnyxGet("/balance")).data || {};
+        balanceCache = { at: Date.now(), body: {
+          balance: Number(b.balance ?? 0), currency: b.currency || "USD",
+          available_credit: b.available_credit != null ? Number(b.available_credit) : null,
+        } };
+      }
+      return send(res, 200, balanceCache.body);
     }
 
     if (req.method === "GET" && req.url === "/api/voip-token") {
