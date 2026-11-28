@@ -7,6 +7,7 @@
 //   Server dials leg B to `to` with privacy:"id", linked + bridged to leg A on answer.
 //   Either side hangs up -> server hangs up the other.
 import http from "node:http";
+import { parsePhoneNumberFromString, getCountries, getCountryCallingCode } from "libphonenumber-js/max";
 import crypto from "node:crypto";
 import dns from "node:dns";
 import net from "node:net";
@@ -143,6 +144,58 @@ async function startCall({ to, callback, caller_id = "private" }) {
 // and found again by name after a restart.
 const APP_CRED_NAME = "private-caller-app";
 let balanceCache = null; // { at, body }
+
+// ---- Call rates (Telnyx public price list, refreshed daily) ----
+const CALL_CONTROL_FEE = 0.002; // Telnyx Voice API fee per minute, per call leg
+const APP_LEG_COST = 0.004;     // approx. per minute for the app's internet leg reaching your number
+let rateCache = { at: 0, rows: [] };
+async function rateRows() {
+  if (rateCache.rows.length && Date.now() - rateCache.at < 24 * 3600_000) return rateCache.rows;
+  const rows = [];
+  for (let page = 1; page <= 20; page++) {
+    const r = await fetch(`${API}/pricing/products/elastic-sip-outbound?page[size]=250&page[number]=${page}`);
+    const j = await r.json();
+    rows.push(...(j.data || []));
+    if (page >= (j.meta?.total_pages || 1)) break;
+  }
+  if (rows.length) rateCache = { at: Date.now(), rows };
+  return rateCache.rows;
+}
+
+/** Per-minute price to call `number` (USD), picked from the country's mobile or landline rates. */
+export async function rateFor(number) {
+  const parsed = parsePhoneNumberFromString(number || "");
+  if (!parsed?.country) return null;
+  const type = parsed.getType() || "";
+  const mobile = type === "MOBILE" || type === "FIXED_LINE_OR_MOBILE";
+  const all = await rateRows();
+  const pick = (iso) => all.filter((x) => x.iso === iso &&
+    !x.origination_prefixes && !/Local|Special|Premium|Shared|Toll|Personal|Satellite/i.test(x.description));
+  let rows = pick(parsed.country);
+  if (!rows.length) {
+    // e.g. Guernsey (+44) has no own price list: use the main country sharing that calling code.
+    const code = parsed.countryCallingCode;
+    for (const c of getCountries()) if (getCountryCallingCode(c) === code && (rows = pick(c)).length) break;
+  }
+  if (!rows.length) return null;
+  const normal = rows.filter((x) => !/High Cost|Alaska|Hawaii|Zone [2-9]/i.test(x.description));
+  const base = normal.length ? normal : rows;
+  const want = base.filter((x) => (mobile ? /Mobile/i : /Fixed/i).test(x.description));
+  const pool = want.length ? want : base;
+  // The most common rate in the group (e.g. Pakistan mobile networks are mostly 0.0633);
+  // if every rate differs, use the country's main entry, else the middle value.
+  const counts = new Map();
+  for (const x of pool) counts.set(Number(x.rate), (counts.get(Number(x.rate)) || 0) + 1);
+  const top = Math.max(...counts.values());
+  let rate;
+  if (top > 1) rate = Math.max(...[...counts].filter(([, c]) => c === top).map(([r]) => r));
+  else {
+    const main = pool.find((x) => /Zone 1|Proper/i.test(x.description) || x.description.endsWith(`- ${x.country}`));
+    const sorted = pool.map((x) => Number(x.rate)).sort((m, n) => m - n);
+    rate = main ? Number(main.rate) : sorted[Math.floor(sorted.length / 2)];
+  }
+  return { country: rows[0].country, iso: parsed.country, kind: mobile ? "mobile" : "landline", rate };
+}
 let appCred = null; // { id, sip_username }
 
 async function telnyxText(path, body) {
@@ -176,6 +229,18 @@ export async function ensureAppCredential() {
     console.log("created Telnyx app credential");
   }
   appCred = { id: cred.id, sip_username: cred.sip_username };
+  // Let the app place calls: use the same outbound voice profile as the Call Control app.
+  try {
+    const cc = (await telnyxGet(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`)).data;
+    const profile = cc?.outbound?.outbound_voice_profile_id;
+    if (profile && cred.connection_id) {
+      const conn = (await telnyxGet(`/credential_connections/${cred.connection_id}`)).data;
+      if (conn?.outbound?.outbound_voice_profile_id !== profile) {
+        await telnyx(`/credential_connections/${cred.connection_id}`, { outbound: { outbound_voice_profile_id: profile } }, "PATCH");
+        console.log("app connection can now place calls");
+      }
+    }
+  } catch (e) { console.warn("could not set the app's outbound profile:", e.message); }
   return appCred;
 }
 
@@ -239,6 +304,23 @@ async function onEvent(evt) {
   // Incoming call to the Telnyx number: answer it, ring the Private Caller app first, and if the
   // app doesn't pick up (offline, no answer) forward it to your own phone with the caller's number.
   if (type === "call.initiated" && p.direction === "incoming") {
+    // Internet call placed from the Private Caller app: it calls our own number with these headers.
+    const hdr = Object.fromEntries((p.custom_headers || []).map((h) => [String(h.name).toLowerCase(), String(h.value)]));
+    if (hdr["x-dial"]) {
+      const dest = hdr["x-dial"], cid = hdr["x-cid"] || "private";
+      const expect = crypto.createHmac("sha256", env.APP_TOKEN).update(`${dest}|${cid}`).digest("hex");
+      const fromApp = appCred && String(p.from || "").includes(appCred.sip_username);
+      if (!E164.test(dest) || !safeEqual(hdr["x-auth"] || "", expect) || (appCred && !fromApp)) {
+        console.warn("rejected app call: bad signature or sender");
+        return hangup(id);
+      }
+      if (cid !== "private" && !(await ownedCallerIds()).includes(cid)) return hangup(id);
+      console.log(`internet call from app: dialing ${dest.slice(0, 4)}… as ${cid === "private" ? "Private Number" : cid}`);
+      started.set(id, Date.now());
+      await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true }) })
+        .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
+      return;
+    }
     const forwardTo = env.FORWARD_TO || [...allowed][0];
     if (!forwardTo || forwardTo === p.from) return hangup(id);
     console.log(`incoming call from ${String(p.from || "unknown").slice(0, 4)}…`);
@@ -372,6 +454,23 @@ export const server = http.createServer(async (req, res) => {
         } };
       }
       return send(res, 200, balanceCache.body);
+    }
+
+    // Price estimate before calling: destination leg + the callback leg to your own phone.
+    if (req.method === "GET" && req.url.startsWith("/api/rate?")) {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const q = new URL(req.url, "http://x").searchParams;
+      const dest = await rateFor(q.get("to"));
+      if (!dest) return send(res, 404, { error: "No rate found for this number" });
+      const cb = await rateFor(q.get("callback") || [...allowed][0]);
+      const r4 = (n) => Math.round(n * 10000) / 10000;
+      return send(res, 200, {
+        currency: "USD", destination: dest, callback: cb,
+        // Callback: your phone is called first (a 2nd paid phone call).
+        per_minute: r4(dest.rate + (cb?.rate || 0) + 2 * CALL_CONTROL_FEE),
+        // Internet: the app calls over data, only the destination is a phone call.
+        per_minute_internet: r4(dest.rate + APP_LEG_COST + 2 * CALL_CONTROL_FEE),
+      });
     }
 
     if (req.method === "GET" && req.url === "/api/voip-token") {
