@@ -119,7 +119,8 @@ function limited(ip) {
   return list.length > 10;
 }
 
-async function startCall({ to, callback, caller_id = "private" }) {
+async function startCall({ to, callback, caller_id = "private", record = false }) {
+  const req = crypto.randomUUID();
   if (!E164.test(to || "")) throw Object.assign(new Error("`to` must be E.164, e.g. +14155550123"), { status: 400 });
   if (!E164.test(callback || "")) throw Object.assign(new Error("`callback` must be E.164"), { status: 400 });
   if (allowed.size && !allowed.has(callback)) throw Object.assign(new Error("This callback number is not allowed"), { status: 403 });
@@ -131,11 +132,12 @@ async function startCall({ to, callback, caller_id = "private" }) {
     to: callback,
     from: env.TELNYX_NUMBER,
     timeout_secs: 30,
-    client_state: b64({ role: "a", dest: to, cid: caller_id }),
+    client_state: b64({ role: "a", dest: to, cid: caller_id, rec: !!record, req }),
   });
   started.set(leg.call_control_id, Date.now());
   console.log(`call started: ringing caller first, then ${to.slice(0, 4)}… as ${caller_id === "private" ? "Private Number" : caller_id}`);
-  return leg.call_control_id;
+  setStatus(req, "calling_you", "", { kind: "callback", dest: to, cb: callback });
+  return { id: leg.call_control_id, req };
 }
 
 // ---- In-app calling (Telnyx WebRTC) ----
@@ -144,6 +146,45 @@ async function startCall({ to, callback, caller_id = "private" }) {
 // and found again by name after a restart.
 const APP_CRED_NAME = "private-caller-app";
 let balanceCache = null; // { at, body }
+
+// Status of each outgoing call, so the app can start its timer only when the other person answers.
+const callStatus = new Map(); // req id -> { state: dialing|answered|ended|failed, cause, at }
+const REQ_RE = /^[A-Za-z0-9-]{8,64}$/;
+function setStatus(req, state, cause = "", extra = {}) {
+  if (!req || !REQ_RE.test(req)) return;
+  const cur = callStatus.get(req) || {};
+  if (cur.state === "ended" || cur.state === "failed") { callStatus.set(req, { ...cur, ...extra }); return; } // final
+  callStatus.set(req, { ...cur, ...extra, state, cause: cause || cur.cause || "", at: Date.now() });
+}
+function patchStatus(req, extra) {
+  const cur = callStatus.get(req);
+  if (cur) callStatus.set(req, { ...cur, ...extra });
+}
+
+/** Approximate cost: Telnyx bills each leg per started minute from answer. */
+async function finishCost(req) {
+  const st = callStatus.get(req);
+  if (!st || st.cost != null || !st.end) return;
+  const mins = (from, to) => (from && to && to > from ? Math.ceil((to - from) / 60000) : 0);
+  const dest = await rateFor(st.dest).catch(() => null);
+  const bMin = mins(st.bAns, st.bEnd || st.end);
+  let total = bMin * ((dest?.rate || 0) + CALL_CONTROL_FEE);
+  const aMin = mins(st.aAns, st.end);
+  if (st.kind === "callback") {
+    const cb = await rateFor(st.cb).catch(() => null);
+    total += aMin * ((cb?.rate || 0) + CALL_CONTROL_FEE);
+  } else {
+    total += aMin * (APP_LEG_COST + CALL_CONTROL_FEE);
+  }
+  patchStatus(req, {
+    cost: Math.round(total * 10000) / 10000,
+    duration_sec: st.bAns ? Math.round(((st.bEnd || st.end) - st.bAns) / 1000) : 0,
+  });
+}
+setInterval(() => {
+  const old = Date.now() - 3600_000;
+  for (const [k, v] of callStatus) if (v.at < old) callStatus.delete(k);
+}, 600_000).unref();
 
 // ---- Call rates (Telnyx public price list, refreshed daily) ----
 const CALL_CONTROL_FEE = 0.002; // Telnyx Voice API fee per minute, per call leg
@@ -322,7 +363,9 @@ async function onEvent(evt) {
       if (cid !== "private" && !(await ownedCallerIds()).includes(cid)) return hangup(id);
       console.log(`internet call from app: dialing ${dest.slice(0, 4)}… as ${cid === "private" ? "Private Number" : cid}`);
       started.set(id, Date.now());
-      await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true }) })
+      const appReq = REQ_RE.test(hdr["x-req"] || "") ? hdr["x-req"] : "";
+      setStatus(appReq, "dialing", "", { kind: "internet", dest, aId: id });
+      await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true, req: appReq, rec: hdr["x-rec"] === "1" }) })
         .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
       return;
     }
@@ -378,12 +421,13 @@ async function onEvent(evt) {
         link_to: id,
         bridge_on_answer: true,
         timeout_secs: 45,
-        client_state: b64({ role: "b" }),
+        client_state: b64({ role: "b", req: state.req || "", rec: !!state.rec, a: id }),
       });
       started.set(b.call_control_id, Date.now());
       peers.set(id, b.call_control_id);
       peers.set(b.call_control_id, id);
       console.log("caller answered; dialing destination");
+      setStatus(state.req, "dialing", "", { aId: id, aAns: Date.now() });
       waiting.add(id);
       await say(id, "Connecting your call. Please wait.").catch((e) => {
         console.error("speak failed:", e.message);
@@ -400,7 +444,23 @@ async function onEvent(evt) {
   } else if (type === "call.answered" && (state?.role === "b" || state?.role === "inapp")) {
     const a = peers.get(id);
     if (a && waiting.delete(a)) await stopAudio(a); // bridged now: stop the ringing tone
+    if (state.role === "b") {
+      setStatus(state.req, "answered", "", { bAns: Date.now() });
+      if (state.rec && a) {
+        // Silent: no beep, no announcement. Both sides, one per channel; Telnyx keeps the file.
+        await telnyx(`/calls/${a}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false })
+          .then(() => console.log("recording started"))
+          .catch((e) => console.error("record_start failed:", e.message));
+      }
+    }
   } else if (type === "call.hangup") {
+    if (state?.role === "b") {
+      const cur = callStatus.get(state.req);
+      setStatus(state.req, cur?.state === "answered" ? "ended" : "failed", p.hangup_cause || "", { bEnd: Date.now() });
+    } else if (state?.role === "a") {
+      setStatus(state.req, "ended", p.hangup_cause || "", { end: Date.now() });
+      finishCost(state.req).catch(() => {});
+    }
     const other = peers.get(id);
     peers.delete(id);
     started.delete(id);
@@ -478,6 +538,46 @@ export const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === "GET" && req.url.startsWith("/api/call-status?")) {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const id = new URL(req.url, "http://x").searchParams.get("req") || "";
+      const st = callStatus.get(id);
+      if (!st) return send(res, 200, { state: "unknown" });
+      return send(res, 200, { state: st.state, cause: st.cause, cost: st.cost ?? null, duration_sec: st.duration_sec ?? null,
+        recording: !!st.recording, answered_at: st.bAns || null });
+    }
+
+    // Call recordings (stored by Telnyx). Download links are fresh on each request.
+    if (req.method === "GET" && req.url === "/api/recordings") {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const j = await telnyxGet("/recordings?page[size]=100");
+      const list = (Array.isArray(j.data) ? j.data : []).map((r) => ({
+        id: r.id,
+        started_at: r.recording_started_at || r.created_at,
+        duration_ms: r.duration_millis || 0,
+        url: r.download_urls?.mp3 || r.download_urls?.wav || "",
+      })).filter((r) => r.url).sort((x, y) => String(y.started_at).localeCompare(String(x.started_at)));
+      return send(res, 200, { recordings: list });
+    }
+    // Record button during a call: { req, on: true|false }. Always silent (no beep).
+    if (req.method === "POST" && req.url === "/api/record") {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const body = JSON.parse(raw || "{}");
+      const st = callStatus.get(String(body.req || ""));
+      if (!st?.aId || st.state !== "answered") return send(res, 409, { error: "The call isn't connected yet" });
+      if (body.on) await telnyx(`/calls/${st.aId}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false });
+      else await telnyx(`/calls/${st.aId}/actions/record_stop`, {});
+      patchStatus(body.req, { recording: !!body.on });
+      return send(res, 200, { ok: true, recording: !!body.on });
+    }
+    if (req.method === "DELETE" && req.url.startsWith("/api/recordings/")) {
+      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
+      const rid = decodeURIComponent(req.url.slice("/api/recordings/".length));
+      if (!/^[A-Za-z0-9-]{8,64}$/.test(rid)) return send(res, 400, { error: "Bad id" });
+      await telnyx(`/recordings/${rid}`, undefined, "DELETE");
+      return send(res, 200, { ok: true });
+    }
+
     if (req.method === "GET" && req.url === "/api/voip-token") {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
       return send(res, 200, await appLoginToken());
@@ -515,8 +615,8 @@ export const server = http.createServer(async (req, res) => {
       const auth = req.headers.authorization || "";
       if (!safeEqual(auth, `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
       if (limited(clientIp(req))) return send(res, 429, { error: "Too many requests" });
-      const id = await startCall(JSON.parse(raw || "{}"));
-      return send(res, 200, { ok: true, call_control_id: id });
+      const { id, req: callReq } = await startCall(JSON.parse(raw || "{}"));
+      return send(res, 200, { ok: true, call_control_id: id, req: callReq });
     }
 
     if (req.method === "POST" && req.url === "/webhooks/telnyx") {
