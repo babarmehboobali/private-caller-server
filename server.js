@@ -8,6 +8,14 @@
 //   Either side hangs up -> server hangs up the other.
 import http from "node:http";
 import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
+
+// Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
+// IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
+// Prefer IPv4 and race both families so a broken IPv6 path can't stall dialing.
+dns.setDefaultResultOrder("ipv4first");
+net.setDefaultAutoSelectFamily?.(true);
 
 // Load secrets from a .env file in this folder if present (Hostinger / plain `node server.js`).
 // Running with `node --env-file=.env server.js` already set them, so a missing file is fine.
@@ -226,4 +234,9 @@ export const server = http.createServer(async (req, res) => {
 // Start listening unless a test sets NO_LISTEN (so the hosting platform just runs this file).
 if (!env.NO_LISTEN) {
   server.listen(PORT, () => console.log(`Private Caller server on :${PORT}`));
+  // Startup check: how fast can this host reach Telnyx? Should be well under 1s.
+  const t0 = Date.now();
+  telnyxGet("/phone_numbers?page[size]=1")
+    .then(() => console.log(`Telnyx API reachable in ${secs(t0)}`))
+    .catch((e) => console.error(`Telnyx API check failed after ${secs(t0)}: ${e.message}`));
 }
