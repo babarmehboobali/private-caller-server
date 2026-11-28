@@ -8,6 +8,14 @@
 //   Either side hangs up -> server hangs up the other.
 import http from "node:http";
 import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
+
+// Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
+// IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
+// Prefer IPv4 and race both families so a broken IPv6 path can't stall dialing.
+dns.setDefaultResultOrder("ipv4first");
+net.setDefaultAutoSelectFamily?.(true);
 
 // Load secrets from a .env file in this folder if present (Hostinger / plain `node server.js`).
 // Running with `node --env-file=.env server.js` already set them, so a missing file is fine.
@@ -31,17 +39,21 @@ if (allowed.size === 0) {
 if (!env.TELNYX_PUBLIC_KEY) console.warn("WARNING: TELNYX_PUBLIC_KEY not set, webhooks are NOT verified.");
 
 const peers = new Map(); // call_control_id -> other leg's call_control_id
+const started = new Map(); // call_control_id -> ms when that leg was dialed (for timing logs)
+const secs = (t) => (t ? ((Date.now() - t) / 1000).toFixed(1) + "s" : "?");
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
 const unb64 = (s) => { try { return JSON.parse(Buffer.from(s || "", "base64").toString()); } catch { return null; } };
 
 async function telnyx(path, body) {
+  const t0 = Date.now();
   const r = await fetch(API + path, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.TELNYX_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const json = await r.json().catch(() => ({}));
+  if (Date.now() - t0 > 2000) console.warn(`slow Telnyx API ${path}: ${secs(t0)}`);
   if (!r.ok) throw new Error(json?.errors?.[0]?.detail || `Telnyx HTTP ${r.status}`);
   return json.data;
 }
@@ -106,6 +118,7 @@ async function startCall({ to, callback, caller_id = "private" }) {
     timeout_secs: 30,
     client_state: b64({ role: "a", dest: to, cid: caller_id }),
   });
+  started.set(leg.call_control_id, Date.now());
   console.log(`call started: ringing caller first, then ${to.slice(0, 4)}… as ${caller_id === "private" ? "Private Number" : caller_id}`);
   return leg.call_control_id;
 }
@@ -115,6 +128,10 @@ async function onEvent(evt) {
   const p = evt?.data?.payload || {};
   const state = unb64(p.client_state);
   const id = p.call_control_id;
+  // How late did Telnyx deliver this webhook? A big number here means the delay is the webhook, not the phone network.
+  const lag = evt?.data?.occurred_at ? ((Date.now() - Date.parse(evt.data.occurred_at)) / 1000).toFixed(1) : "?";
+  if (type) console.log(`[${state?.role || "?"}] ${type} (${secs(started.get(id))} after dial, webhook lag ${lag}s)` +
+    (type === "call.hangup" ? ` cause=${p.hangup_cause} sip=${p.sip_hangup_cause || "-"} source=${p.hangup_source || "-"}` : ""));
 
   if (type === "call.answered" && state?.role === "a" && !peers.has(id)) {
     peers.set(id, null); // reserve so retries don't dial twice
@@ -132,6 +149,7 @@ async function onEvent(evt) {
         timeout_secs: 45,
         client_state: b64({ role: "b" }),
       });
+      started.set(b.call_control_id, Date.now());
       peers.set(id, b.call_control_id);
       peers.set(b.call_control_id, id);
       console.log("caller answered; dialing destination");
@@ -143,6 +161,7 @@ async function onEvent(evt) {
   } else if (type === "call.hangup") {
     const other = peers.get(id);
     peers.delete(id);
+    started.delete(id);
     if (other) { peers.delete(other); await hangup(other); }
   }
 }
@@ -215,4 +234,18 @@ export const server = http.createServer(async (req, res) => {
 // Start listening unless a test sets NO_LISTEN (so the hosting platform just runs this file).
 if (!env.NO_LISTEN) {
   server.listen(PORT, () => console.log(`Private Caller server on :${PORT}`));
+  // Startup check: how fast can this host reach Telnyx? Should be well under 1s.
+  const t0 = Date.now();
+  telnyxGet("/phone_numbers?page[size]=1")
+    .then(() => console.log(`Telnyx API reachable in ${secs(t0)}`))
+    .catch((e) => console.error(`Telnyx API check failed after ${secs(t0)}: ${e.message}`));
+
+  // Render's free plan puts the server to sleep after 15 min with no traffic, and waking it
+  // takes ~50s. That delay lands on the next call. Ping our own public URL every 10 min so it
+  // stays awake. Render sets RENDER_EXTERNAL_URL automatically; set KEEP_AWAKE=0 to turn this off.
+  const selfUrl = env.KEEP_AWAKE_URL || env.RENDER_EXTERNAL_URL;
+  if (selfUrl && env.KEEP_AWAKE !== "0") {
+    setInterval(() => fetch(`${selfUrl}/health`).catch(() => {}), 10 * 60_000).unref();
+    console.log(`keep-awake: pinging ${selfUrl}/health every 10 min`);
+  }
 }
