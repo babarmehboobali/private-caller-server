@@ -85,7 +85,7 @@ test('automatic recording updates app status; invalid switches never reach the p
 test('health reports the server version; new endpoints require the app token', async () => {
   const h = await api('/health', undefined, false);
   assert.equal(h.body.ok, true);
-  assert.equal(h.body.version, '1.8.1');
+  assert.equal(h.body.version, '1.9.0');
   for (const p of ['/api/gateways', '/api/peers/check?to=%2B15551234569']) {
     assert.equal((await api(p, undefined, false)).status, 401, p);
   }
@@ -139,4 +139,44 @@ test('gateway Wi-Fi link dials the gateway phone with the destination, not the P
 test('least-cost route is off unless configured', async () => {
   const { lcrRoute } = await import('./server.js');
   assert.equal(lcrRoute('+923001234567'), null); // LCR off unless configured
+});
+
+test('own signalling: /ws pairs main phone and SIM phone and relays call setup, audio offer and hangup', async () => {
+  const { WebSocket } = await import('ws');
+  const url = base.replace('http', 'ws') + '/ws';
+  const open = (headers) => new Promise((resolve, reject) => {
+    const w = new WebSocket(url, { headers });
+    const inbox = [];
+    w.on('message', (d) => inbox.push(JSON.parse(String(d))));
+    w.on('open', () => resolve({ w, inbox }));
+    w.on('error', reject);
+    w.on('unexpected-response', (_q, r) => reject(new Error('HTTP ' + r.statusCode)));
+  });
+  const waitFor = async (box, pred) => {
+    for (let i = 0; i < 200; i++) { const m = box.inbox.find(pred); if (m) return m; await new Promise(r => setTimeout(r, 10)); }
+    throw new Error('timeout');
+  };
+  await assert.rejects(open({ Authorization: 'Bearer wrong-token-wrong-token-wrong' }));
+  const auth = { Authorization: `Bearer ${process.env.APP_TOKEN}` };
+  const gw = await open(auth);
+  const hello = await waitFor(gw, (m) => m.type === 'hello');
+  assert.ok(hello.iceServers[0].urls.some((u) => u.startsWith('stun:')));
+  gw.w.send(JSON.stringify({ type: 'gw_register', id: 'gw-test', name: 'Spare', sims: [] }));
+  await waitFor(gw, (m) => m.type === 'gw_registered');
+  const app = await open(auth);
+  await waitFor(app, (m) => m.type === 'gw_list' && m.gateways.some((g) => g.id === 'gw-test'));
+  app.w.send(JSON.stringify({ type: 'link_call', callId: 'c1', gatewayId: 'gw-test', to: '+923001234567', sim: 1, hide: false }));
+  const call = await waitFor(gw, (m) => m.type === 'link_call');
+  assert.equal(call.to, '+923001234567');
+  app.w.send(JSON.stringify({ type: 'rtc', callId: 'c1', kind: 'offer', sdp: 'v=0' }));
+  assert.equal((await waitFor(gw, (m) => m.type === 'rtc')).sdp, 'v=0');
+  gw.w.send(JSON.stringify({ type: 'link_state', callId: 'c1', state: 'active' }));
+  await waitFor(app, (m) => m.type === 'link_state' && m.state === 'active');
+  // Busy: a second call to the same SIM phone is refused.
+  app.w.send(JSON.stringify({ type: 'link_call', callId: 'c2', gatewayId: 'gw-test', to: '+923001234567' }));
+  assert.match((await waitFor(app, (m) => m.type === 'link_hangup' && m.callId === 'c2')).reason, /already/);
+  app.w.send(JSON.stringify({ type: 'link_hangup', callId: 'c1', reason: 'user' }));
+  await waitFor(gw, (m) => m.type === 'link_hangup' && m.callId === 'c1');
+  assert.equal((await api('/api/rtc-config')).status, 200);
+  gw.w.close(); app.w.close();
 });

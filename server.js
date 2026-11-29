@@ -13,7 +13,7 @@ import dns from "node:dns";
 import net from "node:net";
 import { WebSocketServer } from "ws";
 
-export const VERSION = "1.8.1";
+export const VERSION = "1.9.0";
 
 // Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
 // IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
@@ -31,16 +31,18 @@ const E164 = /^\+[1-9]\d{6,14}$/;
 const PORT = Number(env.PORT || 8080);
 const allowed = new Set((env.ALLOWED_CALLBACKS || "").split(",").map((s) => s.trim()).filter(Boolean));
 
-for (const k of ["TELNYX_API_KEY", "TELNYX_CONNECTION_ID", "TELNYX_NUMBER", "APP_TOKEN"]) {
-  if (!env[k]) { console.error(`Missing env ${k}`); process.exit(1); }
-}
+// Only APP_TOKEN is required. The SIM-phone link (our own signalling + peer-to-peer audio) needs
+// nothing else. Telnyx is optional: without its 3 settings, the Telnyx call routes just reply 503.
+if (!env.APP_TOKEN) { console.error("Missing env APP_TOKEN"); process.exit(1); }
+export const TELNYX_ON = ["TELNYX_API_KEY", "TELNYX_CONNECTION_ID", "TELNYX_NUMBER"].every((k) => !!env[k]);
+if (!TELNYX_ON) console.warn("Telnyx not configured: SIM-phone link only (Telnyx call routes disabled).");
 if (env.APP_TOKEN === "change-me" || env.APP_TOKEN.length < 24) {
   console.error("APP_TOKEN is too weak. Use: openssl rand -hex 32"); process.exit(1);
 }
-if (allowed.size === 0) {
+if (TELNYX_ON && allowed.size === 0) {
   console.error("ALLOWED_CALLBACKS is empty. Add your own phone number(s) in E.164, e.g. +15551234567"); process.exit(1);
 }
-if (!env.TELNYX_PUBLIC_KEY) console.warn("WARNING: TELNYX_PUBLIC_KEY not set, webhooks are NOT verified.");
+if (TELNYX_ON && !env.TELNYX_PUBLIC_KEY) console.warn("WARNING: TELNYX_PUBLIC_KEY not set, webhooks are NOT verified.");
 
 const peers = new Map(); // call_control_id -> other leg's call_control_id
 const started = new Map(); // call_control_id -> ms when that leg was dialed (for timing logs)
@@ -211,7 +213,8 @@ const onlinePeers = new Map();    // E.164 -> ws
 const onlineGateways = new Map(); // id -> { ws, id, name, sims }
 const sockets = new Set();
 function gatewayList() {
-  return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1).map(({ id, name, sims }) => ({ id, name, sims }));
+  return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1)
+    .map(({ id, name, sims, ws, root }) => ({ id, name, sims, root: !!root, busy: gwBusy(ws) }));
 }
 function broadcastGateways() {
   const msg = JSON.stringify({ type: "gw_list", gateways: gatewayList() });
@@ -585,10 +588,20 @@ export const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, "http://x").pathname;
     const authed = () => safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`);
-    if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, version: VERSION });
+    if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, version: VERSION, telnyx: TELNYX_ON, gateways_online: gatewayList().length });
     if (req.method === "GET" && req.url === "/ringback.wav") {
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
       return res.end(RINGBACK);
+    }
+
+    // ICE servers for the direct phone-to-phone audio link (STUN + optional TURN from env).
+    if (req.method === "GET" && path === "/api/rtc-config") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      return send(res, 200, { iceServers: iceServers() });
+    }
+    const noTelnyx = ["/api/gateways", "/api/gateway/call", "/api/peers/check"];
+    if (!TELNYX_ON && (path.startsWith("/api/") || path.startsWith("/webhooks/")) && !noTelnyx.includes(path)) {
+      return send(res, 503, { error: "Telnyx is not configured on this server. Use Call via my SIM phone." });
     }
 
     // Account balance for the app header (cached 60s so opening the app repeatedly stays cheap).
@@ -766,26 +779,91 @@ server.on("upgrade", (req, socket, head) => {
   }
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
 });
+// ---- Direct SIM-phone link (no Telnyx): server only relays signalling; audio is peer-to-peer WebRTC ----
+const links = new Map(); // callId -> { app: ws, gw: ws, gwId, at }
+function gwBusy(ws) { for (const l of links.values()) if (l.gw === ws) return true; return false; }
+export function iceServers() {
+  const list = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }];
+  const turn = String(env.TURN_URLS || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (turn.length) list.push({ urls: turn, username: env.TURN_USERNAME || "", credential: env.TURN_CREDENTIAL || "" });
+  return list;
+}
+function sendJson(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function endLink(callId, reason, fromWs) {
+  const l = links.get(callId); if (!l) return;
+  links.delete(callId);
+  setImmediate(broadcastGateways);
+  for (const w of [l.app, l.gw]) if (w !== fromWs) sendJson(w, { type: "link_hangup", callId, reason });
+}
+setInterval(() => { // forget links that never got going (or were left behind) after 4h
+  for (const [id, l] of links) if (Date.now() - l.at > 4 * 3600_000) endLink(id, "expired");
+  broadcastGateways();
+}, 60_000).unref();
+
 wss.on("connection", (ws) => {
   let peerNum = null, gwId = null;
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
   sockets.add(ws);
+  sendJson(ws, { type: "hello", version: VERSION, iceServers: iceServers() });
   ws.send(JSON.stringify({ type: "gw_list", gateways: gatewayList() }));
-  const ping = setInterval(() => { if (ws.readyState === 1) ws.ping(); }, 25_000);
+  // Keep-alive: ping every 20s; a socket that missed a pong is dead (phone lost Wi-Fi) -> drop it.
+  const ping = setInterval(() => {
+    if (ws.readyState !== 1) return;
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false; ws.ping();
+  }, 20_000);
   ws.on("message", (raw) => {
     let m; try { m = JSON.parse(String(raw)); } catch { return; }
+    if (m.type === "ping") return sendJson(ws, { type: "pong", t: m.t });
     if (m.type === "peer_register" && E164.test(m.number || "")) {
       peerNum = m.number; onlinePeers.set(peerNum, ws);
       ws.send(JSON.stringify({ type: "peer_registered", number: peerNum }));
     } else if (m.type === "gw_register" && m.id) {
       gwId = String(m.id).slice(0, 64);
       onlineGateways.set(gwId, { ws, id: gwId, name: String(m.name || "Gateway phone").slice(0, 64),
-        sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [] });
+        sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [], root: m.root === true });
+      // A SIM phone that reconnected mid-call takes its live links back.
+      for (const l of links.values()) if (l.gwId === gwId && l.gw !== ws) { l.gw = ws; }
       ws.send(JSON.stringify({ type: "gw_registered", id: gwId }));
       broadcastGateways();
     } else if (m.type === "gw_status") {
       const out = JSON.stringify({ type: "gw_status", gatewayId: gwId, reqId: String(m.reqId || ""),
         status: String(m.status || ""), detail: String(m.detail || "").slice(0, 300) });
       for (const s of sockets) if (s !== ws && s.readyState === 1) s.send(out);
+    } else if (m.type === "link_call") {
+      // Main phone asks a gateway to place a SIM call and open a direct audio link.
+      const callId = String(m.callId || "").slice(0, 64);
+      const to = String(m.to || "");
+      if (!callId || !E164.test(to)) return sendJson(ws, { type: "link_hangup", callId, reason: "Invalid number" });
+      // Picked phone, or auto-pick: first online SIM phone that is not already on a call.
+      const gw = (m.gatewayId && onlineGateways.get(String(m.gatewayId))) ||
+        [...onlineGateways.values()].find((g) => g.ws.readyState === 1 && !gwBusy(g.ws));
+      if (!gw || gw.ws.readyState !== 1) return sendJson(ws, { type: "link_hangup", callId, reason: "Your SIM phone is offline. Open PC Gateway on it and check Wi-Fi." });
+      if (gwBusy(gw.ws)) return sendJson(ws, { type: "link_hangup", callId, reason: "Your SIM phone is already on a call." });
+      links.set(callId, { app: ws, gw: gw.ws, gwId: gw.id, at: Date.now() });
+      sendJson(gw.ws, { type: "link_call", callId, to, sim: Number.isInteger(m.sim) ? m.sim : -1,
+        hide: m.hide === true, name: String(m.name || "").slice(0, 64) });
+      sendJson(ws, { type: "link_state", callId, state: "sent", gatewayId: gw.id, detail: `Asking ${gw.name}…` });
+      broadcastGateways();
+      console.log(`link ${callId.slice(0, 8)}: app -> gateway ${gw.id} (${to.slice(0, 4)}…)`);
+    } else if (m.type === "rtc" || m.type === "link_state" || m.type === "link_dtmf") {
+      // Relay SDP/ICE and SIM call state to the other side of the link.
+      const l = links.get(String(m.callId || "")); if (!l) return;
+      const other = ws === l.app ? l.gw : ws === l.gw ? l.app : null;
+      if (!other) return;
+      sendJson(other, m);
+      if (m.type === "link_state" && m.state === "active") l.active = true;
+      if (m.type === "link_state" && m.state === "ended") endLink(String(m.callId), String(m.detail || "ended"), ws);
+    } else if (m.type === "link_resume") {
+      // Main phone reconnected its socket mid-call.
+      const l = links.get(String(m.callId || ""));
+      if (!l) sendJson(ws, { type: "link_hangup", callId: String(m.callId || ""), reason: "Call already ended" });
+      else { if (m.role === "gw") l.gw = ws; else l.app = ws; sendJson(ws, { type: "link_resumed", callId: m.callId }); }
+    } else if (m.type === "link_hangup") {
+      const callId = String(m.callId || "");
+      const l = links.get(callId);
+      if (l && (ws === l.app || ws === l.gw)) endLink(callId, String(m.reason || "hung up").slice(0, 200), ws);
     }
   });
   ws.on("close", () => {
@@ -793,6 +871,14 @@ wss.on("connection", (ws) => {
     sockets.delete(ws);
     if (peerNum && onlinePeers.get(peerNum) === ws) onlinePeers.delete(peerNum);
     if (gwId && onlineGateways.get(gwId)?.ws === ws) { onlineGateways.delete(gwId); broadcastGateways(); }
+    // Do not kill a live link on a socket blip: the phones keep talking peer-to-peer.
+    // Only end links whose call has not started audio yet after 45s without the socket coming back.
+    for (const [id, l] of links) if (l.app === ws || l.gw === ws) {
+      setTimeout(() => {
+        const cur = links.get(id);
+        if (cur && (cur.app.readyState !== 1 || cur.gw.readyState !== 1) && !cur.active) endLink(id, "connection lost");
+      }, 45_000).unref();
+    }
   });
 });
 
@@ -816,10 +902,10 @@ if (!env.NO_LISTEN) {
   // editing: PUBLIC_URL (e.g. a Cloudflare tunnel) or, on Render, its fixed onrender.com address.
   // The server that started last receives the call events. SET_WEBHOOK=0 turns this off.
   const hookBase = env.PUBLIC_URL || env.RENDER_EXTERNAL_URL;
-  if (hookBase && env.SET_WEBHOOK !== "0") setTelnyxWebhook(hookBase.replace(/\/+$/, "") + "/webhooks/telnyx");
+  if (TELNYX_ON && hookBase && env.SET_WEBHOOK !== "0") setTelnyxWebhook(hookBase.replace(/\/+$/, "") + "/webhooks/telnyx");
   // Startup check: how fast can this host reach Telnyx? Should be well under 1s.
   const t0 = Date.now();
-  telnyxGet("/phone_numbers?page[size]=1")
+  if (TELNYX_ON) telnyxGet("/phone_numbers?page[size]=1")
     .then(() => console.log(`Telnyx API reachable in ${secs(t0)}`))
     .then(() => telnyxGet(`/phone_numbers?filter[phone_number]=${encodeURIComponent(env.TELNYX_NUMBER)}`))
     .then((j) => {
