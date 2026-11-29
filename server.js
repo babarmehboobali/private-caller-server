@@ -11,6 +11,9 @@ import { parsePhoneNumberFromString, getCountries, getCountryCallingCode } from 
 import crypto from "node:crypto";
 import dns from "node:dns";
 import net from "node:net";
+import { WebSocketServer } from "ws";
+
+export const VERSION = "1.8.1";
 
 // Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
 // IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
@@ -85,7 +88,7 @@ const hangup = (id) => telnyx(`/calls/${id}/actions/hangup`, {}).catch(() => {})
 
 export function verifyTelnyx(rawBody, sigB64, ts, publicKeyB64, now = Date.now()) {
   if (!sigB64 || !ts) return false;
-  if (Math.abs(now / 1000 - Number(ts)) > 300) return false; // replay window 5 min
+  if (!/^\d+$/.test(String(ts)) || !Number.isFinite(Number(ts)) || Math.abs(now / 1000 - Number(ts)) > 300) return false; // replay window 5 min
   const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(publicKeyB64, "base64")]);
   const key = crypto.createPublicKey({ key: der, format: "der", type: "spki" });
   return crypto.verify(null, Buffer.from(`${ts}|${rawBody}`), key, Buffer.from(sigB64, "base64"));
@@ -166,7 +169,7 @@ async function finishCost(req) {
   const st = callStatus.get(req);
   if (!st || st.cost != null || !st.end) return;
   const mins = (from, to) => (from && to && to > from ? Math.ceil((to - from) / 60000) : 0);
-  const dest = await rateFor(st.dest).catch(() => null);
+  const dest = st.kind === "gateway" ? { rate: 0 } : await lcrOrRate(st.dest);
   const bMin = mins(st.bAns, st.bEnd || st.end);
   let total = bMin * ((dest?.rate || 0) + CALL_CONTROL_FEE);
   const aMin = mins(st.aAns, st.end);
@@ -185,6 +188,35 @@ setInterval(() => {
   const old = Date.now() - 3600_000;
   for (const [k, v] of callStatus) if (v.at < old) callStatus.delete(k);
 }, 600_000).unref();
+
+// ---- Optional least-cost route (DIDWW / Zadarma SIP trunk), env only ----
+const LCR = {
+  uri: (env.LCR_SIP_URI || "").trim(), user: (env.LCR_SIP_USER || "").trim(), pass: (env.LCR_SIP_PASS || "").trim(),
+  prefixes: (env.LCR_PREFIXES || "").split(",").map((x) => x.trim()).filter(Boolean),
+  rate: env.LCR_RATE_PER_MIN ? Number(env.LCR_RATE_PER_MIN) : null,
+};
+export function lcrRoute(dest) {
+  if (!LCR.uri || !E164.test(dest || "") || !LCR.prefixes.some((pre) => dest.startsWith(pre))) return null;
+  const host = LCR.uri.replace(/^sip:/, "");
+  return { to: `sip:${dest.slice(1)}@${host}`, auth: LCR.user ? { sip_auth_username: LCR.user, sip_auth_password: LCR.pass } : null };
+}
+async function lcrOrRate(number) {
+  const base = await rateFor(number).catch(() => null);
+  if (lcrRoute(number) && LCR.rate != null) return { ...(base || {}), rate: LCR.rate, route: "lcr" };
+  return base;
+}
+
+// ---- Realtime (/ws): gateway phones and app presence ----
+const onlinePeers = new Map();    // E.164 -> ws
+const onlineGateways = new Map(); // id -> { ws, id, name, sims }
+const sockets = new Set();
+function gatewayList() {
+  return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1).map(({ id, name, sims }) => ({ id, name, sims }));
+}
+function broadcastGateways() {
+  const msg = JSON.stringify({ type: "gw_list", gateways: gatewayList() });
+  for (const ws of sockets) if (ws.readyState === 1) ws.send(msg);
+}
 
 // ---- Call rates (Telnyx public price list, refreshed daily) ----
 const CALL_CONTROL_FEE = 0.002; // Telnyx Voice API fee per minute, per call leg
@@ -250,9 +282,17 @@ async function telnyxText(path, body) {
   return text;
 }
 
-export async function ensureAppCredential() {
-  if (appCred) return appCred;
-  const found = await telnyxGet(`/telephony_credentials?filter[name]=${APP_CRED_NAME}&page[size]=1`);
+let gwCred = null; // separate login for the SIM-gateway phone, so incoming calls never ring it
+const GW_CRED_NAME = "private-caller-gateway";
+export async function ensureGatewayCredential() {
+  if (gwCred) return gwCred;
+  gwCred = await ensureAppCredential(GW_CRED_NAME);
+  return gwCred;
+}
+
+export async function ensureAppCredential(credName = APP_CRED_NAME) {
+  if (credName === APP_CRED_NAME && appCred) return appCred;
+  const found = await telnyxGet(`/telephony_credentials?filter[name]=${credName}&page[size]=1`);
   let cred = found?.data?.[0];
   if (!cred) {
     const conns = await telnyxGet(`/credential_connections?filter[connection_name][contains]=${APP_CRED_NAME}&page[size]=1`);
@@ -266,10 +306,12 @@ export async function ensureAppCredential() {
       });
       console.log("created Telnyx credential connection for the app");
     }
-    cred = await telnyx("/telephony_credentials", { connection_id: conn.id, name: APP_CRED_NAME });
-    console.log("created Telnyx app credential");
+    cred = await telnyx("/telephony_credentials", { connection_id: conn.id, name: credName });
+    console.log(`created Telnyx credential ${credName}`);
   }
-  appCred = { id: cred.id, sip_username: cred.sip_username };
+  const made = { id: cred.id, sip_username: cred.sip_username };
+  if (credName !== APP_CRED_NAME) return made;
+  appCred = made;
   // Let the app place calls: use the same outbound voice profile as the Call Control app.
   try {
     const cc = (await telnyxGet(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`)).data;
@@ -289,8 +331,8 @@ export async function ensureAppCredential() {
   return appCred;
 }
 
-async function appLoginToken() {
-  const cred = await ensureAppCredential();
+async function appLoginToken(role = "app") {
+  const cred = role === "gateway" ? await ensureGatewayCredential() : await ensureAppCredential();
   const token = (await telnyxText(`/telephony_credentials/${cred.id}/token`)).trim().replace(/^"|"$/g, "");
   // dial_number: the app places internet calls by calling this number (see X-Dial handling).
   return { token, sip_username: cred.sip_username, dial_number: env.TELNYX_NUMBER };
@@ -360,12 +402,15 @@ async function onEvent(evt) {
         console.warn("rejected app call: bad signature or sender");
         return hangup(id);
       }
-      if (cid !== "private" && !(await ownedCallerIds()).includes(cid)) return hangup(id);
+      const gwLink = hdr["x-gw"] === "1";
+      if (gwLink && cid !== "gw-private" && cid !== "gw-sim") return hangup(id);
+      if (!gwLink && cid !== "private" && !(await ownedCallerIds()).includes(cid)) return hangup(id);
       console.log(`internet call from app: dialing ${dest.slice(0, 4)}… as ${cid === "private" ? "Private Number" : cid}`);
       started.set(id, Date.now());
       const appReq = REQ_RE.test(hdr["x-req"] || "") ? hdr["x-req"] : "";
-      setStatus(appReq, "dialing", "", { kind: "internet", dest, aId: id });
-      await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true, req: appReq, rec: hdr["x-rec"] === "1" }) })
+      const gw = gwLink ? { priv: cid === "gw-private", sim: Number.parseInt(hdr["x-gw-sim"] || "-1", 10) || -1 } : null;
+      setStatus(appReq, "dialing", "", { kind: gw ? "gateway" : "internet", dest, aId: id });
+      await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true, req: appReq, rec: hdr["x-rec"] === "1", gw }) })
         .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
       return;
     }
@@ -407,15 +452,51 @@ async function onEvent(evt) {
     return;
   }
 
+  if (type === "call.answered" && state?.role === "a" && state.gw && !peers.has(id)) {
+    peers.set(id, null);
+    try {
+      const cred = await ensureGatewayCredential();
+      const b = await telnyx("/calls", {
+        connection_id: env.TELNYX_CONNECTION_ID,
+        to: `sip:${cred.sip_username}@sip.telnyx.com`,
+        from: env.TELNYX_NUMBER,
+        custom_headers: [
+          { name: "X-Gw-Dial", value: state.dest },
+          { name: "X-Gw-Private", value: state.gw.priv ? "1" : "0" },
+          { name: "X-Gw-Sim", value: String(state.gw.sim ?? -1) },
+          { name: "X-Gw-Req", value: state.req || "" },
+        ],
+        link_to: id,
+        bridge_on_answer: true,
+        timeout_secs: 30,
+        client_state: b64({ role: "b", req: state.req || "", rec: !!state.rec, a: id, gw: true }),
+      });
+      started.set(b.call_control_id, Date.now());
+      peers.set(id, b.call_control_id);
+      peers.set(b.call_control_id, id);
+      console.log("gateway link: ringing the gateway phone");
+      setStatus(state.req, "dialing", "", { aId: id, aAns: Date.now() });
+      waiting.add(id);
+      await ringback(id).catch(() => {});
+    } catch (e) {
+      console.error("gateway link failed:", e.message);
+      peers.delete(id);
+      await hangup(id);
+    }
+    return;
+  }
+
   if (type === "call.answered" && state?.role === "a" && !peers.has(id)) {
     peers.set(id, null); // reserve so retries don't dial twice
     try {
       const isPrivate = !state.cid || state.cid === "private";
       // Re-check ownership at dial time (the list is cached, numbers can be released).
       if (!isPrivate && !(await ownedCallerIds()).includes(state.cid)) throw new Error("caller ID no longer owned");
+      const lcr = lcrRoute(state.dest);
       const b = await telnyx("/calls", {
         connection_id: env.TELNYX_CONNECTION_ID,
-        to: state.dest,
+        to: lcr ? lcr.to : state.dest,
+        ...(lcr?.auth || {}),
         from: isPrivate ? env.TELNYX_NUMBER : state.cid, // must be a valid owned number even when hidden
         privacy: isPrivate ? "id" : "none",              // "id" = withhold caller ID from the called party
         link_to: id,
@@ -449,7 +530,7 @@ async function onEvent(evt) {
       if (state.rec && a) {
         // Silent: no beep, no announcement. Both sides, one per channel; Telnyx keeps the file.
         await telnyx(`/calls/${a}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false })
-          .then(() => console.log("recording started"))
+          .then(() => { patchStatus(state.req, { recording: true }); console.log("recording started"); })
           .catch((e) => console.error("record_start failed:", e.message));
       }
     }
@@ -502,7 +583,9 @@ export const server = http.createServer(async (req, res) => {
   for await (const chunk of req) { raw += chunk; if (raw.length > 64_000) return send(res, 413, { error: "Too large" }); }
 
   try {
-    if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true });
+    const path = new URL(req.url, "http://x").pathname;
+    const authed = () => safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`);
+    if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, version: VERSION });
     if (req.method === "GET" && req.url === "/ringback.wav") {
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
       return res.end(RINGBACK);
@@ -525,12 +608,13 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url.startsWith("/api/rate?")) {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
       const q = new URL(req.url, "http://x").searchParams;
-      const dest = await rateFor(q.get("to"));
+      const dest = await lcrOrRate(q.get("to"));
       if (!dest) return send(res, 404, { error: "No rate found for this number" });
       const cb = await rateFor(q.get("callback") || [...allowed][0]);
       const r4 = (n) => Math.round(n * 10000) / 10000;
       return send(res, 200, {
         currency: "USD", destination: dest, callback: cb,
+        country: dest.country || "International", kind: dest.kind || "PSTN", route: dest.route || "telnyx",
         // Callback: your phone is called first (a 2nd paid phone call).
         per_minute: r4(dest.rate + (cb?.rate || 0) + 2 * CALL_CONTROL_FEE),
         // Internet: the app calls over data, only the destination is a phone call.
@@ -543,7 +627,7 @@ export const server = http.createServer(async (req, res) => {
       const id = new URL(req.url, "http://x").searchParams.get("req") || "";
       const st = callStatus.get(id);
       if (!st) return send(res, 200, { state: "unknown" });
-      return send(res, 200, { state: st.state, cause: st.cause, cost: st.cost ?? null, duration_sec: st.duration_sec ?? null,
+      return send(res, 200, { req: id, route: st.kind || "telnyx", state: st.state, cause: st.cause, cost: st.cost ?? null, duration_sec: st.duration_sec ?? null,
         recording: !!st.recording, answered_at: st.bAns || null });
     }
 
@@ -556,6 +640,12 @@ export const server = http.createServer(async (req, res) => {
         started_at: r.recording_started_at || r.created_at,
         duration_ms: r.duration_millis || 0,
         url: r.download_urls?.mp3 || r.download_urls?.wav || "",
+        // field names used by the 1.8 app
+        created_at: r.recording_started_at || r.created_at,
+        duration_millis: r.duration_millis || 0,
+        download_url: r.download_urls?.mp3 || r.download_urls?.wav || "",
+        channels: r.channels || "dual",
+        status: r.status || "completed",
       })).filter((r) => r.url).sort((x, y) => String(y.started_at).localeCompare(String(x.started_at)));
       return send(res, 200, { recordings: list });
     }
@@ -563,6 +653,7 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/api/record") {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
       const body = JSON.parse(raw || "{}");
+      if (typeof body.on !== "boolean") return send(res, 400, { error: "`on` must be true or false" });
       const st = callStatus.get(String(body.req || ""));
       if (!st?.aId || st.state !== "answered") return send(res, 409, { error: "The call isn't connected yet" });
       if (body.on) await telnyx(`/calls/${st.aId}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false });
@@ -578,9 +669,36 @@ export const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
 
-    if (req.method === "GET" && req.url === "/api/voip-token") {
-      if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
-      return send(res, 200, await appLoginToken());
+    if (req.method === "GET" && path === "/api/voip-token") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      const role = new URL(req.url, "http://x").searchParams.get("role") === "gateway" ? "gateway" : "app";
+      return send(res, 200, await appLoginToken(role));
+    }
+
+    // Free app-to-app presence (is this number's app online right now?)
+    if (req.method === "GET" && path === "/api/peers/check") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      const to = new URL(req.url, "http://x").searchParams.get("to") || "";
+      return send(res, 200, { online: onlinePeers.get(to)?.readyState === 1 });
+    }
+
+    // SIM-gateway phones that are online now
+    if (req.method === "GET" && path === "/api/gateways") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      return send(res, 200, { gateways: gatewayList() });
+    }
+    // Command-only gateway call (no audio link): the gateway phone dials and you talk on it.
+    if (req.method === "POST" && path === "/api/gateway/call") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      const body = JSON.parse(raw || "{}");
+      const gw = onlineGateways.get(String(body.gateway_id || ""));
+      if (!E164.test(body.to || "")) return send(res, 400, { error: "`to` must be E.164" });
+      if (!gw || gw.ws.readyState !== 1) return send(res, 404, { error: "Selected gateway phone is offline." });
+      const reqId = crypto.randomUUID();
+      gw.ws.send(JSON.stringify({ type: "gw_dial", reqId, to: body.to, privateNumber: body.private_number === true,
+        simSubId: Number.isInteger(body.sim_sub_id) ? body.sim_sub_id : -1 }));
+      return send(res, 200, { ok: true, req: reqId, gateway: gw.name,
+        notice: "Call sent to the gateway phone. Talk on the gateway handset or its speaker." });
     }
 
     if (req.method === "GET" && req.url === "/api/caller-ids") {
@@ -588,7 +706,8 @@ export const server = http.createServer(async (req, res) => {
       const owned = await ownedCallerIds(true);
       return send(res, 200, {
         caller_ids: [{ id: "private", label: "Private Number (hidden)" },
-          ...owned.map((n) => ({ id: n, label: callerIdCache.verified?.has(n) ? `${n} (verified)` : n }))],
+          ...owned.map((n) => ({ id: n, verified: true,
+            label: callerIdCache.verified?.has(n) ? `${n} (verified)` : `${n} (your Telnyx number)` }))],
       });
     }
 
@@ -597,18 +716,19 @@ export const server = http.createServer(async (req, res) => {
       if (!safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`)) return send(res, 401, { error: "Unauthorized" });
       if (limited(clientIp(req))) return send(res, 429, { error: "Too many requests" });
       const body = JSON.parse(raw || "{}");
+      body.phone_number = body.phone_number || body.number; // 1.8 app sends `number`
       if (!E164.test(body.phone_number || "")) return send(res, 400, { error: "Number must be E.164, e.g. +923001234567" });
       if (req.url.endsWith("/verify")) {
         const method = body.method === "call" ? "call" : "sms";
         await telnyx("/verified_numbers", { phone_number: body.phone_number, verification_method: method });
         console.log(`verification code sent by ${method} to ${body.phone_number.slice(0, 4)}…`);
-        return send(res, 200, { ok: true });
+        return send(res, 200, { ok: true, message: `Code sent by ${method}.` });
       }
       if (!/^\d{3,10}$/.test(String(body.code || ""))) return send(res, 400, { error: "Enter the code you received" });
       await telnyx(`/verified_numbers/${encodeURIComponent(body.phone_number)}/actions/verify`, { verification_code: String(body.code) });
       callerIdCache.at = 0; // refresh list
       console.log(`number verified: ${body.phone_number.slice(0, 4)}…`);
-      return send(res, 200, { ok: true });
+      return send(res, 200, { ok: true, id: body.phone_number, label: `${body.phone_number} (verified)` });
     }
 
     if (req.method === "POST" && req.url === "/api/call") {
@@ -634,6 +754,46 @@ export const server = http.createServer(async (req, res) => {
     send(res, e.status || (telnyxMsg ? 502 : 500), { error: e.status ? e.message : telnyxMsg || "Server error" });
     if (!e.status) console.error(e);
   }
+});
+
+// Realtime socket: app presence + SIM-gateway registration/commands. Auth = same Bearer token.
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64_000 });
+server.on("upgrade", (req, socket, head) => {
+  const u = new URL(req.url, "http://x");
+  const token = u.searchParams.get("token") || String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  if (u.pathname !== "/ws" || !safeEqual(token, env.APP_TOKEN)) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy();
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+});
+wss.on("connection", (ws) => {
+  let peerNum = null, gwId = null;
+  sockets.add(ws);
+  ws.send(JSON.stringify({ type: "gw_list", gateways: gatewayList() }));
+  const ping = setInterval(() => { if (ws.readyState === 1) ws.ping(); }, 25_000);
+  ws.on("message", (raw) => {
+    let m; try { m = JSON.parse(String(raw)); } catch { return; }
+    if (m.type === "peer_register" && E164.test(m.number || "")) {
+      peerNum = m.number; onlinePeers.set(peerNum, ws);
+      ws.send(JSON.stringify({ type: "peer_registered", number: peerNum }));
+    } else if (m.type === "gw_register" && m.id) {
+      gwId = String(m.id).slice(0, 64);
+      onlineGateways.set(gwId, { ws, id: gwId, name: String(m.name || "Gateway phone").slice(0, 64),
+        sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [] });
+      ws.send(JSON.stringify({ type: "gw_registered", id: gwId }));
+      broadcastGateways();
+    } else if (m.type === "gw_status") {
+      const out = JSON.stringify({ type: "gw_status", gatewayId: gwId, reqId: String(m.reqId || ""),
+        status: String(m.status || ""), detail: String(m.detail || "").slice(0, 300) });
+      for (const s of sockets) if (s !== ws && s.readyState === 1) s.send(out);
+    }
+  });
+  ws.on("close", () => {
+    clearInterval(ping);
+    sockets.delete(ws);
+    if (peerNum && onlinePeers.get(peerNum) === ws) onlinePeers.delete(peerNum);
+    if (gwId && onlineGateways.get(gwId)?.ws === ws) { onlineGateways.delete(gwId); broadcastGateways(); }
+  });
 });
 
 export async function setTelnyxWebhook(url) {
