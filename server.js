@@ -262,6 +262,14 @@ export function checkSession(tok) {
   const want = crypto.createHmac("sha256", sessKey).update(`${parts[0]}.${parts[1]}|${h.slice(-16)}`).digest("base64url");
   return safeEqual(parts[2], want) ? user : null;
 }
+// SMS relay: bodies are only passed through. Incoming SMS are kept in memory for up to 15 min
+// (max 50 per account) so a phone that was briefly offline still gets them; nothing is written to disk.
+const smsQueue = new Map(); // acct -> [{ at, msg }]
+function queueSms(acct, msg) {
+  const q = (smsQueue.get(acct) || []).filter((x) => Date.now() - x.at < 15 * 60_000);
+  q.push({ at: Date.now(), msg }); while (q.length > 50) q.shift();
+  smsQueue.set(acct, q);
+}
 const authTries = new Map(); // ip -> { n, at } : slow down password guessing
 function tooMany(ip) {
   const t = authTries.get(ip) || { n: 0, at: Date.now() };
@@ -900,6 +908,7 @@ wss.on("connection", (ws) => {
   sockets.add(ws);
   sendJson(ws, { type: "hello", version: VERSION, iceServers: iceServers() });
   ws.send(JSON.stringify({ type: "gw_list", gateways: gatewayList(ws.acct) }));
+  for (const x of smsQueue.get(ws.acct || "_legacy") || []) if (Date.now() - x.at < 15 * 60_000) ws.send(JSON.stringify({ ...x.msg, queued: true }));
   // Keep-alive: ping every 20s; a socket that missed a pong is dead (phone lost Wi-Fi) -> drop it.
   const ping = setInterval(() => {
     if (ws.readyState !== 1) return;
@@ -921,6 +930,31 @@ wss.on("connection", (ws) => {
       for (const l of links.values()) if (l.gwId === gwId && l.gw !== ws) { l.gw = ws; }
       ws.send(JSON.stringify({ type: "gw_registered", id: gwId }));
       broadcastGateways();
+    } else if (m.type === "sms_send") {
+      // Ask one of my phones to send an SMS from its SIM.
+      const acct = ws.acct || "_legacy";
+      const msgId = String(m.msgId || "").slice(0, 64);
+      const g = onlineGateways.get(String(m.gatewayId || ""));
+      if (!msgId || !E164.test(String(m.to || "")) && !/^[0-9+*#]{3,20}$/.test(String(m.to || ""))) return sendJson(ws, { type: "sms_status", msgId, status: "failed", detail: "Invalid number" });
+      if (!g || (g.acct || "_legacy") !== acct || g.ws.readyState !== 1) return sendJson(ws, { type: "sms_status", msgId, status: "failed", detail: "That phone is offline" });
+      g.ws.smsReply = g.ws.smsReply || new Map();
+      g.ws.smsReply.set(msgId, ws);
+      sendJson(g.ws, { type: "sms_send", msgId, to: String(m.to), body: String(m.body || "").slice(0, 2000), sim: Number.isInteger(m.sim) ? m.sim : -1 });
+      sendJson(ws, { type: "sms_status", msgId, status: "queued", detail: `Sending from ${g.name}…` });
+    } else if (m.type === "sms_status") {
+      const back = ws.smsReply?.get(String(m.msgId || ""));
+      const out = { type: "sms_status", msgId: String(m.msgId || ""), status: String(m.status || ""), detail: String(m.detail || "").slice(0, 200), gatewayId: gwId };
+      if (back) sendJson(back, out);
+      if (["delivered", "failed"].includes(out.status)) ws.smsReply?.delete(out.msgId);
+    } else if (m.type === "sms_in") {
+      // A phone received an SMS: pass it to every other phone on the same account.
+      const acct = ws.acct || "_legacy";
+      const g = gwId ? onlineGateways.get(gwId) : null;
+      const out = { type: "sms_in", id: String(m.id || crypto.randomUUID()).slice(0, 64), from: String(m.from || "").slice(0, 40),
+        body: String(m.body || "").slice(0, 4000), at: Number(m.at) || Date.now(), gatewayId: gwId, phone: g?.name || "",
+        sim: String(m.sim || "").slice(0, 40) };
+      queueSms(acct, out);
+      for (const w of sockets) if (w !== ws && w.readyState === 1 && (w.acct || "_legacy") === acct) w.send(JSON.stringify(out));
     } else if (m.type === "gw_update" && gwId) {
       const g = onlineGateways.get(gwId);
       if (g && g.ws === ws) {

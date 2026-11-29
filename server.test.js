@@ -224,3 +224,28 @@ test('accounts: register, login, wrong password, isolation between accounts, cha
   assert.equal(exp.body.count, 2);
   for (const x of [gwA, appA, appB]) x.w.close();
 });
+
+test('sms: send through another phone and relay incoming sms to the same account only', async () => {
+  const { WebSocket } = await import('ws');
+  const url = base.replace('http', 'ws') + '/ws';
+  const open = () => new Promise((resolve, reject) => {
+    const w = new WebSocket(url, { headers: { Authorization: `Bearer ${process.env.APP_TOKEN}` } });
+    const inbox = []; w.on('message', (d) => inbox.push(JSON.parse(String(d))));
+    w.on('open', () => resolve({ w, inbox })); w.on('error', reject);
+  });
+  const waitFor = async (box, pred) => { for (let i = 0; i < 200; i++) { const m = box.inbox.find(pred); if (m) return m; await new Promise(r => setTimeout(r, 10)); } throw new Error('timeout'); };
+  const gw = await open(); gw.w.send(JSON.stringify({ type: 'gw_register', id: 'gw-sms', name: 'Hall', sims: [] }));
+  await waitFor(gw, (m) => m.type === 'gw_registered');
+  const app = await open();
+  app.w.send(JSON.stringify({ type: 'sms_send', msgId: 'm1', gatewayId: 'gw-sms', to: '+923001234567', body: 'hi' }));
+  const cmd = await waitFor(gw, (m) => m.type === 'sms_send');
+  assert.equal(cmd.body, 'hi');
+  gw.w.send(JSON.stringify({ type: 'sms_status', msgId: 'm1', status: 'sent' }));
+  await waitFor(app, (m) => m.type === 'sms_status' && m.status === 'sent');
+  gw.w.send(JSON.stringify({ type: 'sms_in', from: '+923009999999', body: 'hello back', sim: 'SIM 1' }));
+  const inc = await waitFor(app, (m) => m.type === 'sms_in');
+  assert.equal(inc.phone, 'Hall');
+  const late = await open(); // a phone that connects later still gets it (short in-memory queue)
+  assert.equal((await waitFor(late, (m) => m.type === 'sms_in')).body, 'hello back');
+  for (const x of [gw, app, late]) x.w.close();
+});
