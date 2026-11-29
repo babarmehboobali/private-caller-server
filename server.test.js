@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 Object.assign(process.env, {
-  NO_LISTEN: '1', TELNYX_API_KEY: 'test-only', TELNYX_CONNECTION_ID: 'test-connection',
+  ACCOUNTS_FILE: '/tmp/pc-test-accounts-' + process.pid + '.json', NO_LISTEN: '1', TELNYX_API_KEY: 'test-only', TELNYX_CONNECTION_ID: 'test-connection',
   TELNYX_NUMBER: '+15551234567', ALLOWED_CALLBACKS: '+15551234568',
   APP_TOKEN: 'test-token-with-at-least-24-characters',
 });
@@ -85,7 +85,7 @@ test('automatic recording updates app status; invalid switches never reach the p
 test('health reports the server version; new endpoints require the app token', async () => {
   const h = await api('/health', undefined, false);
   assert.equal(h.body.ok, true);
-  assert.equal(h.body.version, '1.9.0');
+  assert.equal(h.body.version, '2.0.0');
   for (const p of ['/api/gateways', '/api/peers/check?to=%2B15551234569']) {
     assert.equal((await api(p, undefined, false)).status, 401, p);
   }
@@ -179,4 +179,48 @@ test('own signalling: /ws pairs main phone and SIM phone and relays call setup, 
   await waitFor(gw, (m) => m.type === 'link_hangup' && m.callId === 'c1');
   assert.equal((await api('/api/rtc-config')).status, 200);
   gw.w.close(); app.w.close();
+});
+
+test('accounts: register, login, wrong password, isolation between accounts, change password', async () => {
+  const post = async (p, body, extra = {}) => {
+    const r = await actualFetch(base + p, { method: 'POST', headers: { Authorization: `Bearer ${process.env.APP_TOKEN}`, ...extra }, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  assert.equal((await post('/api/auth/login', { username: 'home', password: 'secret1' })).body.code, 'no_account');
+  const reg = await post('/api/auth/register', { username: 'Home', password: 'secret1' });
+  assert.equal(reg.status, 200); assert.equal(reg.body.username, 'home');
+  assert.equal((await post('/api/auth/register', { username: 'home', password: 'other12' })).status, 409);
+  assert.equal((await post('/api/auth/register', { username: 'home', password: 'secret1' })).status, 200); // re-create is idempotent
+  assert.equal((await post('/api/auth/login', { username: 'home', password: 'nope123' })).status, 401);
+  const a = (await post('/api/auth/login', { username: 'home', password: 'secret1' })).body.session;
+  const b = (await post('/api/auth/register', { username: 'office', password: 'secret2' })).body.session;
+  const { WebSocket } = await import('ws');
+  const url = base.replace('http', 'ws') + '/ws';
+  const open = (sess) => new Promise((resolve, reject) => {
+    const w = new WebSocket(url, { headers: { Authorization: `Bearer ${process.env.APP_TOKEN}`, 'X-Session': sess } });
+    const inbox = []; w.on('message', (d) => inbox.push(JSON.parse(String(d))));
+    w.on('open', () => resolve({ w, inbox })); w.on('error', reject);
+    w.on('unexpected-response', (_q, r) => reject(new Error('HTTP ' + r.statusCode)));
+  });
+  const waitFor = async (box, pred) => { for (let i = 0; i < 200; i++) { const m = box.inbox.find(pred); if (m) return m; await new Promise(r => setTimeout(r, 10)); } throw new Error('timeout'); };
+  await assert.rejects(open('bogus.token.sig'));
+  const gwA = await open(a);
+  gwA.w.send(JSON.stringify({ type: 'gw_register', id: 'gw-home-1', name: 'Kitchen', sims: [], battery: 80 }));
+  await waitFor(gwA, (m) => m.type === 'gw_registered');
+  const appA = await open(a); const appB = await open(b);
+  const listA = await waitFor(appA, (m) => m.type === 'gw_list' && m.gateways.length === 1);
+  assert.equal(listA.gateways[0].battery, 80);
+  await new Promise(r => setTimeout(r, 50));
+  assert.ok(appB.inbox.filter((m) => m.type === 'gw_list').every((m) => m.gateways.every((g) => g.id !== 'gw-home-1')), 'other account must not see it');
+  appB.w.send(JSON.stringify({ type: 'link_call', callId: 'x1', gatewayId: 'gw-home-1', to: '+923001234567' }));
+  assert.match((await waitFor(appB, (m) => m.type === 'link_hangup' && m.callId === 'x1')).reason, /offline/);
+  gwA.w.send(JSON.stringify({ type: 'link_call', callId: 'x2', gatewayId: 'gw-home-1', to: '+923001234567' }));
+  assert.match((await waitFor(gwA, (m) => m.type === 'link_hangup' && m.callId === 'x2')).reason, /This phone/);
+  const ch = await post('/api/auth/password', { password: 'secret1', new_password: 'secret9' }, { 'X-Session': a });
+  assert.equal(ch.status, 200);
+  await assert.rejects(open(a)); // old session invalid after password change
+  await open(ch.body.session).then(({ w }) => w.close());
+  const exp = await api('/api/auth/export');
+  assert.equal(exp.body.count, 2);
+  for (const x of [gwA, appA, appB]) x.w.close();
 });

@@ -12,8 +12,10 @@ import crypto from "node:crypto";
 import dns from "node:dns";
 import net from "node:net";
 import { WebSocketServer } from "ws";
+import bcrypt from "bcryptjs";
+import fs from "node:fs";
 
-export const VERSION = "1.9.0";
+export const VERSION = "2.0.0";
 
 // Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
 // IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
@@ -212,13 +214,59 @@ async function lcrOrRate(number) {
 const onlinePeers = new Map();    // E.164 -> ws
 const onlineGateways = new Map(); // id -> { ws, id, name, sims }
 const sockets = new Set();
-function gatewayList() {
-  return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1)
-    .map(({ id, name, sims, ws, root }) => ({ id, name, sims, root: !!root, busy: gwBusy(ws) }));
+// Phones are grouped by account: a phone only sees and calls through phones signed in to the same account.
+// Old apps without a login share the "_legacy" group.
+function gatewayList(acct = "_legacy") {
+  return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1 && (g.acct || "_legacy") === acct)
+    .map(({ id, name, sims, ws, root, battery, charging }) => ({ id, name, sims, root: !!root, busy: gwBusy(ws),
+      battery: Number.isFinite(battery) ? battery : null, charging: !!charging }));
 }
 function broadcastGateways() {
-  const msg = JSON.stringify({ type: "gw_list", gateways: gatewayList() });
-  for (const ws of sockets) if (ws.readyState === 1) ws.send(msg);
+  const cache = new Map();
+  for (const ws of sockets) {
+    if (ws.readyState !== 1) continue;
+    const a = ws.acct || "_legacy";
+    if (!cache.has(a)) cache.set(a, JSON.stringify({ type: "gw_list", gateways: gatewayList(a) }));
+    ws.send(cache.get(a));
+  }
+}
+
+// ---- Accounts (username + password, bcrypt) ----
+// Store: JSON file (ACCOUNTS_FILE, default ./data/accounts.json) + optional env seed ACCOUNTS="user:bcrypthash,...".
+// Render's free plan has no persistent disk, so the file is lost on redeploy/restart. The apps keep the user's
+// credentials (encrypted) and silently re-create a missing account with the same password, and
+// GET /api/auth/export (APP_TOKEN) prints an ACCOUNTS value to paste into Render's env for permanence.
+const ACCOUNTS_FILE = env.ACCOUNTS_FILE || new URL("./data/accounts.json", import.meta.url).pathname;
+const accounts = new Map(); // username -> bcrypt hash
+for (const pair of String(env.ACCOUNTS || "").split(",").map((x) => x.trim()).filter(Boolean)) {
+  const i = pair.indexOf(":"); if (i > 0) accounts.set(pair.slice(0, i).toLowerCase(), pair.slice(i + 1));
+}
+try { for (const [u, h] of Object.entries(JSON.parse(fs.readFileSync(ACCOUNTS_FILE, "utf8")))) accounts.set(u, h); } catch {}
+function saveAccounts() {
+  try { fs.mkdirSync(new URL(".", "file://" + ACCOUNTS_FILE).pathname, { recursive: true });
+    fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(Object.fromEntries(accounts))); } catch (e) { console.error("accounts save:", e.message); }
+}
+const USER_RE = /^[a-z0-9._-]{3,32}$/;
+const sessKey = crypto.createHash("sha256").update("pc-session|" + (env.SESSION_SECRET || env.APP_TOKEN || "")).digest();
+export function makeSession(user) {
+  const h = accounts.get(user) || "";
+  const body = `${Buffer.from(user).toString("base64url")}.${Date.now().toString(36)}`;
+  const sig = crypto.createHmac("sha256", sessKey).update(body + "|" + h.slice(-16)).digest("base64url");
+  return `${body}.${sig}`;
+}
+export function checkSession(tok) {
+  const parts = String(tok || "").split(".");
+  if (parts.length !== 3) return null;
+  let user; try { user = Buffer.from(parts[0], "base64url").toString(); } catch { return null; }
+  const h = accounts.get(user); if (!h) return null;
+  const want = crypto.createHmac("sha256", sessKey).update(`${parts[0]}.${parts[1]}|${h.slice(-16)}`).digest("base64url");
+  return safeEqual(parts[2], want) ? user : null;
+}
+const authTries = new Map(); // ip -> { n, at } : slow down password guessing
+function tooMany(ip) {
+  const t = authTries.get(ip) || { n: 0, at: Date.now() };
+  if (Date.now() - t.at > 10 * 60_000) { t.n = 0; t.at = Date.now(); }
+  t.n++; authTries.set(ip, t); return t.n > 30;
 }
 
 // ---- Call rates (Telnyx public price list, refreshed daily) ----
@@ -588,10 +636,49 @@ export const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, "http://x").pathname;
     const authed = () => safeEqual(req.headers.authorization || "", `Bearer ${env.APP_TOKEN}`);
-    if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, version: VERSION, telnyx: TELNYX_ON, gateways_online: gatewayList().length });
+    if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, version: VERSION, telnyx: TELNYX_ON, gateways_online: [...onlineGateways.values()].filter((g) => g.ws.readyState === 1).length, accounts: accounts.size });
     if (req.method === "GET" && req.url === "/ringback.wav") {
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": RINGBACK.length, "Cache-Control": "public, max-age=86400" });
       return res.end(RINGBACK);
+    }
+
+    // Accounts: register / login / change password (all also need the APP_TOKEN).
+    if (req.method === "POST" && path.startsWith("/api/auth/")) {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0];
+      if (tooMany(ip)) return send(res, 429, { error: "Too many attempts. Wait 10 minutes." });
+      const b = JSON.parse(raw || "{}");
+      const user = String(b.username || "").trim().toLowerCase();
+      const pass = String(b.password || "");
+      if (path === "/api/auth/register" || path === "/api/auth/login") {
+        if (!USER_RE.test(user)) return send(res, 400, { error: "Username: 3-32 letters, numbers, . _ -" });
+        if (pass.length < 6 || pass.length > 128) return send(res, 400, { error: "Password must be at least 6 characters." });
+        const h = accounts.get(user);
+        if (path === "/api/auth/register") {
+          if (h && !bcrypt.compareSync(pass, h)) return send(res, 409, { error: "That username is taken." });
+          if (!h) { accounts.set(user, bcrypt.hashSync(pass, 10)); saveAccounts(); console.log(`account created: ${user}`); }
+          return send(res, 200, { username: user, session: makeSession(user) });
+        }
+        if (!h) return send(res, 404, { error: "No account with that username. Create one first.", code: "no_account" });
+        if (!bcrypt.compareSync(pass, h)) return send(res, 401, { error: "Wrong password." });
+        return send(res, 200, { username: user, session: makeSession(user) });
+      }
+      if (path === "/api/auth/password") {
+        const me = checkSession(req.headers["x-session"]);
+        if (!me) return send(res, 401, { error: "Signed out. Sign in again." });
+        const newPass = String(b.new_password || "");
+        if (!bcrypt.compareSync(pass, accounts.get(me))) return send(res, 401, { error: "Current password is wrong." });
+        if (newPass.length < 6 || newPass.length > 128) return send(res, 400, { error: "New password must be at least 6 characters." });
+        accounts.set(me, bcrypt.hashSync(newPass, 10)); saveAccounts();
+        // Other phones' sessions become invalid; they must sign in with the new password.
+        for (const w of sockets) if (w.acct === me) w.close(4001, "password changed");
+        return send(res, 200, { username: me, session: makeSession(me) });
+      }
+      return send(res, 404, { error: "Not found" });
+    }
+    if (req.method === "GET" && path === "/api/auth/export") {
+      if (!authed()) return send(res, 401, { error: "Unauthorized" });
+      return send(res, 200, { ACCOUNTS: [...accounts].map(([u, h]) => `${u}:${h}`).join(","), count: accounts.size });
     }
 
     // ICE servers for the direct phone-to-phone audio link (STUN + optional TURN from env).
@@ -599,7 +686,7 @@ export const server = http.createServer(async (req, res) => {
       if (!authed()) return send(res, 401, { error: "Unauthorized" });
       return send(res, 200, { iceServers: iceServers() });
     }
-    const noTelnyx = ["/api/gateways", "/api/gateway/call", "/api/peers/check"];
+    const noTelnyx = ["/api/gateways", "/api/gateway/call", "/api/peers/check", "/api/auth/export"];
     if (!TELNYX_ON && (path.startsWith("/api/") || path.startsWith("/webhooks/")) && !noTelnyx.includes(path)) {
       return send(res, 503, { error: "Telnyx is not configured on this server. Use Call via my SIM phone." });
     }
@@ -698,7 +785,7 @@ export const server = http.createServer(async (req, res) => {
     // SIM-gateway phones that are online now
     if (req.method === "GET" && path === "/api/gateways") {
       if (!authed()) return send(res, 401, { error: "Unauthorized" });
-      return send(res, 200, { gateways: gatewayList() });
+      return send(res, 200, { gateways: gatewayList(checkSession(req.headers["x-session"]) || "_legacy") });
     }
     // Command-only gateway call (no audio link): the gateway phone dials and you talk on it.
     if (req.method === "POST" && path === "/api/gateway/call") {
@@ -777,7 +864,13 @@ server.on("upgrade", (req, socket, head) => {
   if (u.pathname !== "/ws" || !safeEqual(token, env.APP_TOKEN)) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy();
   }
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+  const sess = u.searchParams.get("session") || req.headers["x-session"];
+  let acct = "_legacy";
+  if (sess) {
+    acct = checkSession(sess);
+    if (!acct) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy(); }
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => { ws.acct = acct; wss.emit("connection", ws); });
 });
 // ---- Direct SIM-phone link (no Telnyx): server only relays signalling; audio is peer-to-peer WebRTC ----
 const links = new Map(); // callId -> { app: ws, gw: ws, gwId, at }
@@ -806,7 +899,7 @@ wss.on("connection", (ws) => {
   ws.on("pong", () => { ws.isAlive = true; });
   sockets.add(ws);
   sendJson(ws, { type: "hello", version: VERSION, iceServers: iceServers() });
-  ws.send(JSON.stringify({ type: "gw_list", gateways: gatewayList() }));
+  ws.send(JSON.stringify({ type: "gw_list", gateways: gatewayList(ws.acct) }));
   // Keep-alive: ping every 20s; a socket that missed a pong is dead (phone lost Wi-Fi) -> drop it.
   const ping = setInterval(() => {
     if (ws.readyState !== 1) return;
@@ -821,12 +914,22 @@ wss.on("connection", (ws) => {
       ws.send(JSON.stringify({ type: "peer_registered", number: peerNum }));
     } else if (m.type === "gw_register" && m.id) {
       gwId = String(m.id).slice(0, 64);
-      onlineGateways.set(gwId, { ws, id: gwId, name: String(m.name || "Gateway phone").slice(0, 64),
-        sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [], root: m.root === true });
+      onlineGateways.set(gwId, { ws, id: gwId, acct: ws.acct, name: String(m.name || "Gateway phone").slice(0, 64),
+        sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [], root: m.root === true,
+        battery: Number(m.battery), charging: m.charging === true });
       // A SIM phone that reconnected mid-call takes its live links back.
       for (const l of links.values()) if (l.gwId === gwId && l.gw !== ws) { l.gw = ws; }
       ws.send(JSON.stringify({ type: "gw_registered", id: gwId }));
       broadcastGateways();
+    } else if (m.type === "gw_update" && gwId) {
+      const g = onlineGateways.get(gwId);
+      if (g && g.ws === ws) {
+        if (m.battery !== undefined) g.battery = Number(m.battery);
+        if (m.charging !== undefined) g.charging = m.charging === true;
+        if (typeof m.name === "string" && m.name.trim()) g.name = m.name.trim().slice(0, 64);
+        if (Array.isArray(m.sims)) g.sims = m.sims.slice(0, 4);
+        broadcastGateways();
+      }
     } else if (m.type === "gw_status") {
       const out = JSON.stringify({ type: "gw_status", gatewayId: gwId, reqId: String(m.reqId || ""),
         status: String(m.status || ""), detail: String(m.detail || "").slice(0, 300) });
@@ -837,8 +940,12 @@ wss.on("connection", (ws) => {
       const to = String(m.to || "");
       if (!callId || !E164.test(to)) return sendJson(ws, { type: "link_hangup", callId, reason: "Invalid number" });
       // Picked phone, or auto-pick: first online SIM phone that is not already on a call.
-      const gw = (m.gatewayId && onlineGateways.get(String(m.gatewayId))) ||
-        [...onlineGateways.values()].find((g) => g.ws.readyState === 1 && !gwBusy(g.ws));
+      const mine = (g) => g && (g.acct || "_legacy") === (ws.acct || "_legacy");
+      const exclude = String(m.excludeGatewayId || "");
+      let gw = m.gatewayId ? onlineGateways.get(String(m.gatewayId)) : null;
+      if (gw && !mine(gw)) gw = null;
+      if (!m.gatewayId) gw = [...onlineGateways.values()].find((g) => mine(g) && g.ws.readyState === 1 && !gwBusy(g.ws) && g.id !== exclude && g.ws !== ws);
+      if (gw && (gw.ws === ws || gw.id === exclude)) return sendJson(ws, { type: "link_hangup", callId, reason: "Use This phone's SIM to call from this phone." });
       if (!gw || gw.ws.readyState !== 1) return sendJson(ws, { type: "link_hangup", callId, reason: "Your SIM phone is offline. Open PC Gateway on it and check Wi-Fi." });
       if (gwBusy(gw.ws)) return sendJson(ws, { type: "link_hangup", callId, reason: "Your SIM phone is already on a call." });
       links.set(callId, { app: ws, gw: gw.ws, gwId: gw.id, at: Date.now() });

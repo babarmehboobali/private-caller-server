@@ -1,1 +1,1 @@
-{"name":"private-caller-server","version":"1.9.0","private":true,"type":"module","main":"server.js","engines":{"node":">=20"},"scripts":{"start":"node server.js","test":"node --test","laptop":"node laptop.mjs"},"dependencies":{"libphonenumber-js":"1.13.15","ws":"^8.18.3"}}
+{"name":"private-caller-server","version":"2.0.0","private":true,"type":"module","main":"server.js","engines":{"node":">=20"},"scripts":{"start":"node server.js","test":"node --test","laptop":"node laptop.mjs"},"dependencies":{"bcryptjs":"^2.4.3","libphonenumber-js":"1.13.15","ws":"^8.18.3"}}
