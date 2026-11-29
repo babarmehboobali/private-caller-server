@@ -131,8 +131,8 @@ async function startCall({ to, callback, caller_id = "private", record = false }
   if (!E164.test(to || "")) throw Object.assign(new Error("`to` must be E.164, e.g. +14155550123"), { status: 400 });
   if (!E164.test(callback || "")) throw Object.assign(new Error("`callback` must be E.164"), { status: 400 });
   if (allowed.size && !allowed.has(callback)) throw Object.assign(new Error("This callback number is not allowed"), { status: 403 });
-  if (caller_id !== "private" && !(await ownedCallerIds()).includes(caller_id)) {
-    throw Object.assign(new Error("Caller ID must be Private or a number you own on Telnyx"), { status: 403 });
+  if (caller_id !== "private" && !E164.test(String(caller_id || ""))) {
+    throw Object.assign(new Error("Caller ID must be Private or a number in +country format"), { status: 403 });
   }
   const leg = await telnyx("/calls", {
     connection_id: env.TELNYX_CONNECTION_ID,
@@ -463,7 +463,7 @@ async function onEvent(evt) {
       }
       const gwLink = hdr["x-gw"] === "1";
       if (gwLink && cid !== "gw-private" && cid !== "gw-sim") return hangup(id);
-      if (!gwLink && cid !== "private" && !(await ownedCallerIds()).includes(cid)) return hangup(id);
+      if (!gwLink && cid !== "private" && !E164.test(cid)) return hangup(id); // any number: no verification step (the carrier may still override an unowned number)
       console.log(`internet call from app: dialing ${dest.slice(0, 4)}… as ${cid === "private" ? "Private Number" : cid}`);
       started.set(id, Date.now());
       const appReq = REQ_RE.test(hdr["x-req"] || "") ? hdr["x-req"] : "";
@@ -550,7 +550,7 @@ async function onEvent(evt) {
     try {
       const isPrivate = !state.cid || state.cid === "private";
       // Re-check ownership at dial time (the list is cached, numbers can be released).
-      if (!isPrivate && !(await ownedCallerIds()).includes(state.cid)) throw new Error("caller ID no longer owned");
+      // Any caller ID number is allowed (no verification). Telnyx/carriers may still reject or replace an unowned number.
       const lcr = lcrRoute(state.dest);
       const b = await telnyx("/calls", {
         connection_id: env.TELNYX_CONNECTION_ID,
