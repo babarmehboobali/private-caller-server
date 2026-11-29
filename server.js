@@ -15,7 +15,7 @@ import { WebSocketServer } from "ws";
 import bcrypt from "bcryptjs";
 import fs from "node:fs";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.0.1";
 
 // Many hosts (shared/VPS) advertise IPv6 but can't actually route it. Node then waits for the
 // IPv6 connect to time out before trying IPv4, which can add 10s+ to every Telnyx API call.
@@ -248,19 +248,41 @@ function saveAccounts() {
 }
 const USER_RE = /^[a-z0-9._-]{3,32}$/;
 const sessKey = crypto.createHash("sha256").update("pc-session|" + (env.SESSION_SECRET || env.APP_TOKEN || "")).digest();
-export function makeSession(user) {
+// Per-device sessions: each phone gets its own token (user + device id). A device can be removed from
+// "My phones" (revoked): its token stops working and it can't sign in again until re-allowed.
+const REVOKED_FILE = env.REVOKED_FILE || ACCOUNTS_FILE.replace(/\.json$/, "") + "-revoked.json";
+const revoked = new Map(); // user -> Set(deviceId)
+try { for (const [u, l] of Object.entries(JSON.parse(fs.readFileSync(REVOKED_FILE, "utf8")))) revoked.set(u, new Set(l)); } catch {}
+function saveRevoked() {
+  try { fs.writeFileSync(REVOKED_FILE, JSON.stringify(Object.fromEntries([...revoked].map(([u, set]) => [u, [...set]])))); } catch (e) { console.error("revoked save:", e.message); }
+}
+const DEV_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export function isRevoked(user, dev) { return !!dev && revoked.get(user)?.has(dev) === true; }
+export function makeSession(user, dev = "") {
   const h = accounts.get(user) || "";
-  const body = `${Buffer.from(user).toString("base64url")}.${Date.now().toString(36)}`;
+  const d = DEV_RE.test(dev) ? dev : "";
+  const body = `${Buffer.from(user).toString("base64url")}.${Date.now().toString(36)}` + (d ? `.${d}` : "");
   const sig = crypto.createHmac("sha256", sessKey).update(body + "|" + h.slice(-16)).digest("base64url");
   return `${body}.${sig}`;
 }
-export function checkSession(tok) {
+export function sessionInfo(tok) {
   const parts = String(tok || "").split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3 && parts.length !== 4) return null;
   let user; try { user = Buffer.from(parts[0], "base64url").toString(); } catch { return null; }
   const h = accounts.get(user); if (!h) return null;
-  const want = crypto.createHmac("sha256", sessKey).update(`${parts[0]}.${parts[1]}|${h.slice(-16)}`).digest("base64url");
-  return safeEqual(parts[2], want) ? user : null;
+  const dev = parts.length === 4 ? parts[2] : "";
+  const body = parts.slice(0, -1).join(".");
+  const want = crypto.createHmac("sha256", sessKey).update(`${body}|${h.slice(-16)}`).digest("base64url");
+  if (!safeEqual(parts[parts.length - 1], want) || isRevoked(user, dev)) return null;
+  return { user, dev };
+}
+export function checkSession(tok) { return sessionInfo(tok)?.user || null; }
+const userFails = new Map(); // username -> { n, at } : lock an account for 15 min after 10 wrong passwords
+function userLocked(user) { const f = userFails.get(user); return f && Date.now() - f.at < 15 * 60_000 && f.n >= 10; }
+function userFail(user) {
+  const f = userFails.get(user) || { n: 0, at: Date.now() };
+  if (Date.now() - f.at > 15 * 60_000) { f.n = 0; f.at = Date.now(); }
+  f.n++; userFails.set(user, f);
 }
 // SMS relay: bodies are only passed through. Incoming SMS are kept in memory for up to 15 min
 // (max 50 per account) so a phone that was briefly offline still gets them; nothing is written to disk.
@@ -658,18 +680,38 @@ export const server = http.createServer(async (req, res) => {
       const b = JSON.parse(raw || "{}");
       const user = String(b.username || "").trim().toLowerCase();
       const pass = String(b.password || "");
+      const dev = DEV_RE.test(String(b.device || "")) ? String(b.device) : "";
       if (path === "/api/auth/register" || path === "/api/auth/login") {
+        if (userLocked(user)) return send(res, 429, { error: "Too many wrong passwords for this account. Wait 15 minutes." });
+        if (isRevoked(user, dev)) return send(res, 403, { error: "This phone was removed from your account. Re-allow it from My phones on another phone.", code: "revoked" });
         if (!USER_RE.test(user)) return send(res, 400, { error: "Username: 3-32 letters, numbers, . _ -" });
         if (pass.length < 6 || pass.length > 128) return send(res, 400, { error: "Password must be at least 6 characters." });
         const h = accounts.get(user);
         if (path === "/api/auth/register") {
-          if (h && !bcrypt.compareSync(pass, h)) return send(res, 409, { error: "That username is taken." });
+          if (h && !bcrypt.compareSync(pass, h)) { userFail(user); return send(res, 409, { error: "That username is taken." }); }
           if (!h) { accounts.set(user, bcrypt.hashSync(pass, 10)); saveAccounts(); console.log(`account created: ${user}`); }
-          return send(res, 200, { username: user, session: makeSession(user) });
+          return send(res, 200, { username: user, session: makeSession(user, dev) });
         }
         if (!h) return send(res, 404, { error: "No account with that username. Create one first.", code: "no_account" });
-        if (!bcrypt.compareSync(pass, h)) return send(res, 401, { error: "Wrong password." });
-        return send(res, 200, { username: user, session: makeSession(user) });
+        if (!bcrypt.compareSync(pass, h)) { userFail(user); return send(res, 401, { error: "Wrong password." }); }
+        userFails.delete(user);
+        return send(res, 200, { username: user, session: makeSession(user, dev) });
+      }
+      if (path === "/api/auth/revoke" || path === "/api/auth/allow") {
+        const si = sessionInfo(req.headers["x-session"]);
+        if (!si) return send(res, 401, { error: "Signed out. Sign in again." });
+        const target = String(b.device || "");
+        if (!DEV_RE.test(target)) return send(res, 400, { error: "Bad device" });
+        if (path === "/api/auth/revoke") {
+          if (target === si.dev) return send(res, 400, { error: "Use Log out to remove this phone." });
+          const set = revoked.get(si.user) || new Set(); set.add(target); revoked.set(si.user, set); saveRevoked();
+          for (const w of sockets) if (w.acct === si.user && w.dev === target) w.close(4003, "removed");
+          const g = onlineGateways.get(target); if (g && g.acct === si.user) onlineGateways.delete(target);
+          broadcastGateways();
+        } else {
+          revoked.get(si.user)?.delete(target); saveRevoked();
+        }
+        return send(res, 200, { ok: true, revoked: [...(revoked.get(si.user) || [])] });
       }
       if (path === "/api/auth/password") {
         const me = checkSession(req.headers["x-session"]);
@@ -680,7 +722,7 @@ export const server = http.createServer(async (req, res) => {
         accounts.set(me, bcrypt.hashSync(newPass, 10)); saveAccounts();
         // Other phones' sessions become invalid; they must sign in with the new password.
         for (const w of sockets) if (w.acct === me) w.close(4001, "password changed");
-        return send(res, 200, { username: me, session: makeSession(me) });
+        return send(res, 200, { username: me, session: makeSession(me, sessionInfo(req.headers["x-session"])?.dev || dev) });
       }
       return send(res, 404, { error: "Not found" });
     }
@@ -873,12 +915,13 @@ server.on("upgrade", (req, socket, head) => {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy();
   }
   const sess = u.searchParams.get("session") || req.headers["x-session"];
-  let acct = "_legacy";
+  let acct = "_legacy", dev = "";
   if (sess) {
-    acct = checkSession(sess);
-    if (!acct) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy(); }
+    const si = sessionInfo(sess);
+    if (!si) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); return socket.destroy(); }
+    acct = si.user; dev = si.dev;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => { ws.acct = acct; wss.emit("connection", ws); });
+  wss.handleUpgrade(req, socket, head, (ws) => { ws.acct = acct; ws.dev = dev; wss.emit("connection", ws); });
 });
 // ---- Direct SIM-phone link (no Telnyx): server only relays signalling; audio is peer-to-peer WebRTC ----
 const links = new Map(); // callId -> { app: ws, gw: ws, gwId, at }
@@ -952,7 +995,7 @@ wss.on("connection", (ws) => {
       const g = gwId ? onlineGateways.get(gwId) : null;
       const out = { type: "sms_in", id: String(m.id || crypto.randomUUID()).slice(0, 64), from: String(m.from || "").slice(0, 40),
         body: String(m.body || "").slice(0, 4000), at: Number(m.at) || Date.now(), gatewayId: gwId, phone: g?.name || "",
-        sim: String(m.sim || "").slice(0, 40) };
+        sim: String(m.sim || "").slice(0, 40), kind: ["sms", "missed", "otp"].includes(m.kind) ? m.kind : "sms" };
       queueSms(acct, out);
       for (const w of sockets) if (w !== ws && w.readyState === 1 && (w.acct || "_legacy") === acct) w.send(JSON.stringify(out));
     } else if (m.type === "gw_update" && gwId) {

@@ -85,7 +85,7 @@ test('automatic recording updates app status; invalid switches never reach the p
 test('health reports the server version; new endpoints require the app token', async () => {
   const h = await api('/health', undefined, false);
   assert.equal(h.body.ok, true);
-  assert.equal(h.body.version, '2.0.0');
+  assert.equal(h.body.version, '2.0.1');
   for (const p of ['/api/gateways', '/api/peers/check?to=%2B15551234569']) {
     assert.equal((await api(p, undefined, false)).status, 401, p);
   }
@@ -248,4 +248,32 @@ test('sms: send through another phone and relay incoming sms to the same account
   const late = await open(); // a phone that connects later still gets it (short in-memory queue)
   assert.equal((await waitFor(late, (m) => m.type === 'sms_in')).body, 'hello back');
   for (const x of [gw, app, late]) x.w.close();
+});
+
+test('per-device sessions: remove a phone from My phones, lock after repeated wrong passwords', async () => {
+  const post = async (p, body, extra = {}) => {
+    const r = await actualFetch(base + p, { method: 'POST', headers: { Authorization: `Bearer ${process.env.APP_TOKEN}`, ...extra }, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  const p1 = (await post('/api/auth/register', { username: 'fam', password: 'pass123', device: 'gw-phone1' })).body.session;
+  const p2 = (await post('/api/auth/login', { username: 'fam', password: 'pass123', device: 'gw-phone2' })).body.session;
+  assert.notEqual(p1, p2);
+  const { WebSocket } = await import('ws');
+  const url = base.replace('http', 'ws') + '/ws';
+  const open = (sess) => new Promise((resolve, reject) => {
+    const w = new WebSocket(url, { headers: { Authorization: `Bearer ${process.env.APP_TOKEN}`, 'X-Session': sess } });
+    w.on('open', () => resolve(w)); w.on('error', reject);
+    w.on('unexpected-response', (_q, r) => reject(new Error('HTTP ' + r.statusCode)));
+  });
+  const w2 = await open(p2);
+  const closed = new Promise((r) => w2.on('close', (code) => r(code)));
+  assert.equal((await post('/api/auth/revoke', { device: 'gw-phone1' }, { 'X-Session': p1 })).status, 400); // can't remove yourself
+  assert.equal((await post('/api/auth/revoke', { device: 'gw-phone2' }, { 'X-Session': p1 })).status, 200);
+  assert.equal(await closed, 4003);
+  await assert.rejects(open(p2));
+  assert.equal((await post('/api/auth/login', { username: 'fam', password: 'pass123', device: 'gw-phone2' })).body.code, 'revoked');
+  assert.equal((await post('/api/auth/allow', { device: 'gw-phone2' }, { 'X-Session': p1 })).status, 200);
+  assert.equal((await post('/api/auth/login', { username: 'fam', password: 'pass123', device: 'gw-phone2' })).status, 200);
+  for (let i = 0; i < 10; i++) await post('/api/auth/login', { username: 'fam', password: 'wrong99' });
+  assert.equal((await post('/api/auth/login', { username: 'fam', password: 'pass123' })).status, 429);
 });
