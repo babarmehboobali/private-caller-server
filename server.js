@@ -218,8 +218,8 @@ const sockets = new Set();
 // Old apps without a login share the "_legacy" group.
 function gatewayList(acct = "_legacy") {
   return [...onlineGateways.values()].filter((g) => g.ws.readyState === 1 && (g.acct || "_legacy") === acct)
-    .map(({ id, name, sims, ws, root, battery, charging }) => ({ id, name, sims, root: !!root, busy: gwBusy(ws),
-      battery: Number.isFinite(battery) ? battery : null, charging: !!charging }));
+    .map(({ id, name, sims, ws, root, battery, charging, signal }) => ({ id, name, sims, root: !!root, busy: gwBusy(ws),
+      battery: Number.isFinite(battery) ? battery : null, charging: !!charging, signal: Number.isFinite(signal) && signal >= 0 ? signal : null }));
 }
 function broadcastGateways() {
   const cache = new Map();
@@ -968,7 +968,7 @@ wss.on("connection", (ws) => {
       gwId = String(m.id).slice(0, 64);
       onlineGateways.set(gwId, { ws, id: gwId, acct: ws.acct, name: String(m.name || "Gateway phone").slice(0, 64),
         sims: Array.isArray(m.sims) ? m.sims.slice(0, 4) : [], root: m.root === true,
-        battery: Number(m.battery), charging: m.charging === true });
+        battery: Number(m.battery), charging: m.charging === true, signal: Number(m.signal) });
       // A SIM phone that reconnected mid-call takes its live links back.
       for (const l of links.values()) if (l.gwId === gwId && l.gw !== ws) { l.gw = ws; }
       ws.send(JSON.stringify({ type: "gw_registered", id: gwId }));
@@ -1003,6 +1003,7 @@ wss.on("connection", (ws) => {
       if (g && g.ws === ws) {
         if (m.battery !== undefined) g.battery = Number(m.battery);
         if (m.charging !== undefined) g.charging = m.charging === true;
+        if (m.signal !== undefined) g.signal = Number(m.signal);
         if (typeof m.name === "string" && m.name.trim()) g.name = m.name.trim().slice(0, 64);
         if (Array.isArray(m.sims)) g.sims = m.sims.slice(0, 4);
         broadcastGateways();
