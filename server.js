@@ -89,6 +89,11 @@ export async function ownedCallerIds(force = false) {
 }
 
 const hangup = (id) => telnyx(`/calls/${id}/actions/hangup`, {}).catch(() => {});
+const earlyA = new Map(); // app call left unanswered while the destination rings -> req id
+// End a call that may still be unanswered (reject) or answered (hangup).
+const endCall = (id) => earlyA.has(id)
+  ? telnyx(`/calls/${id}/actions/reject`, { cause: "USER_BUSY" }).catch(() => hangup(id))
+  : hangup(id);
 
 export function verifyTelnyx(rawBody, sigB64, ts, publicKeyB64, now = Date.now()) {
   if (!sigB64 || !ts) return false;
@@ -181,7 +186,7 @@ async function finishCost(req) {
     const cb = await rateFor(st.cb).catch(() => null);
     total += aMin * ((cb?.rate || 0) + CALL_CONTROL_FEE);
   } else {
-    total += aMin * (APP_LEG_COST + CALL_CONTROL_FEE);
+    total += aMin * (appLegCost() + CALL_CONTROL_FEE);
   }
   patchStatus(req, {
     cost: Math.round(total * 10000) / 10000,
@@ -301,7 +306,8 @@ function tooMany(ip) {
 
 // ---- Call rates (Telnyx public price list, refreshed daily) ----
 const CALL_CONTROL_FEE = 0.002; // Telnyx Voice API fee per minute, per call leg
-const APP_LEG_COST = 0.004;     // approx. per minute for the app's internet leg reaching your number
+// approx. per minute for the app's leg: tiny over a SIP address, more when it phones our number.
+const appLegCost = () => (sipDial ? 0.001 : 0.004);
 let rateCache = { at: 0, rows: [] };
 async function rateRows() {
   if (rateCache.rows.length && Date.now() - rateCache.at < 24 * 3600_000) return rateCache.rows;
@@ -412,11 +418,30 @@ export async function ensureAppCredential(credName = APP_CRED_NAME) {
   return appCred;
 }
 
+// Cheaper internet calls: the app reaches the Call Control app at a SIP address (internet only)
+// instead of phoning our own Telnyx number, which would add a phone-network leg and number charges.
+let sipDial = null; // "sip:pc@<sub>.sip.telnyx.com" once set up
+async function ensureSipDial() {
+  if (sipDial || env.DIRECT_SIP === "0") return sipDial;
+  const app = (await telnyxGet(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`)).data;
+  let sub = app?.inbound?.sip_subdomain;
+  if (!sub || app?.inbound?.sip_subdomain_receive_settings !== "only_my_connections") {
+    sub = sub || "pc" + crypto.createHash("sha256").update(`${env.TELNYX_CONNECTION_ID}|${env.APP_TOKEN}`).digest("hex").slice(0, 14);
+    // only_my_connections: strangers can't call this address, only our own app connection.
+    await telnyx(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`,
+      { inbound: { ...(app?.inbound || {}), sip_subdomain: sub, sip_subdomain_receive_settings: "only_my_connections" } }, "PATCH");
+    console.log("internet calls now reach the server by SIP address (no phone-number leg)");
+  }
+  sipDial = `sip:pc@${sub}.sip.telnyx.com`;
+  return sipDial;
+}
+
 async function appLoginToken(role = "app") {
   const cred = role === "gateway" ? await ensureGatewayCredential() : await ensureAppCredential();
   const token = (await telnyxText(`/telephony_credentials/${cred.id}/token`)).trim().replace(/^"|"$/g, "");
-  // dial_number: the app places internet calls by calling this number (see X-Dial handling).
-  return { token, sip_username: cred.sip_username, dial_number: env.TELNYX_NUMBER };
+  // dial_number: where the app sends internet calls (see X-Dial handling). Falls back to our number.
+  const dial = await ensureSipDial().catch((e) => { console.warn("SIP address setup failed, using the phone number:", e.message); return null; });
+  return { token, sip_username: cred.sip_username, dial_number: dial || env.TELNYX_NUMBER };
 }
 
 function forwardToPhone(id, fwd) {
@@ -491,6 +516,34 @@ async function onEvent(evt) {
       const appReq = REQ_RE.test(hdr["x-req"] || "") ? hdr["x-req"] : "";
       const gw = gwLink ? { priv: cid === "gw-private", sim: Number.parseInt(hdr["x-gw-sim"] || "-1", 10) || -1 } : null;
       setStatus(appReq, "dialing", "", { kind: gw ? "gateway" : "internet", dest, aId: id });
+      if (!gw && env.EARLY_ANSWER !== "1") {
+        // No charge for unanswered calls: leave the app's call unanswered, ring the destination first,
+        // and answer + bridge only when they pick up (see role "b" with early).
+        const isPrivate = cid === "private";
+        const lcr = lcrRoute(dest);
+        try {
+          const b = await telnyx("/calls", {
+            connection_id: env.TELNYX_CONNECTION_ID,
+            to: lcr ? lcr.to : dest,
+            ...(lcr?.auth || {}),
+            from: isPrivate ? env.TELNYX_NUMBER : cid,
+            privacy: isPrivate ? "id" : "none",
+            timeout_secs: 45,
+            client_state: b64({ role: "b", req: appReq, rec: hdr["x-rec"] === "1", a: id, early: true }),
+          });
+          started.set(b.call_control_id, Date.now());
+          peers.set(id, b.call_control_id);
+          peers.set(b.call_control_id, id);
+          earlyA.set(id, appReq);
+          console.log("dialing destination before answering the app (unanswered calls cost nothing)");
+        } catch (e) {
+          console.error("Dial B failed:", e.message);
+          setStatus(appReq, "failed", "dial_failed", { end: Date.now() });
+          earlyA.set(id, appReq);
+          await endCall(id);
+        }
+        return;
+      }
       await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true, req: appReq, rec: hdr["x-rec"] === "1", gw }) })
         .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
       return;
@@ -603,6 +656,24 @@ async function onEvent(evt) {
   } else if (type === "call.speak.ended") {
     if (ending.delete(id)) await hangup(id);
     else if (waiting.has(id)) await ringback(id).catch((e) => console.error("ringback failed:", e.message));
+  } else if (type === "call.answered" && state?.role === "b" && state.early) {
+    // Destination picked up: now answer the app's call; the bridge follows on its call.answered.
+    const a = peers.get(id);
+    setStatus(state.req, "answered", "", { bAns: Date.now() });
+    if (!a) return hangup(id);
+    await telnyx(`/calls/${a}/actions/answer`, { client_state: b64({ role: "a", early: true, b: id, req: state.req, rec: !!state.rec }) })
+      .catch((e) => { console.error("answer app failed:", e.message); return Promise.all([hangup(a), hangup(id)]); });
+  } else if (type === "call.answered" && state?.role === "a" && state.early) {
+    earlyA.delete(id);
+    patchStatus(state.req, { aAns: Date.now() });
+    await telnyx(`/calls/${id}/actions/bridge`, { call_control_id: state.b })
+      .then(() => console.log("bridged app and destination"))
+      .catch((e) => { console.error("bridge failed:", e.message); return Promise.all([hangup(id), hangup(state.b)]); });
+    if (state.rec) {
+      await telnyx(`/calls/${id}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false })
+        .then(() => { patchStatus(state.req, { recording: true }); console.log("recording started"); })
+        .catch((e) => console.error("record_start failed:", e.message));
+    }
   } else if (type === "call.answered" && (state?.role === "b" || state?.role === "inapp")) {
     const a = peers.get(id);
     if (a && waiting.delete(a)) await stopAudio(a); // bridged now: stop the ringing tone
@@ -616,6 +687,13 @@ async function onEvent(evt) {
       }
     }
   } else if (type === "call.hangup") {
+    if (earlyA.has(id)) {
+      // App hung up (or was rejected) before the destination answered: nothing was billed on this leg.
+      const r = earlyA.get(id);
+      earlyA.delete(id);
+      setStatus(r, "ended", p.hangup_cause || "", { end: Date.now() });
+      finishCost(r).catch(() => {});
+    }
     if (state?.role === "b") {
       const cur = callStatus.get(state.req);
       setStatus(state.req, cur?.state === "answered" ? "ended" : "failed", p.hangup_cause || "", { bEnd: Date.now() });
@@ -648,7 +726,7 @@ async function onEvent(evt) {
         await say(other, failText(p.hangup_cause)).catch(() => { ending.delete(other); return hangup(other); });
         setTimeout(() => { if (ending.delete(other)) hangup(other); }, 12_000).unref();
       } else {
-        await hangup(other);
+        await endCall(other);
       }
     }
   }
@@ -768,7 +846,7 @@ export const server = http.createServer(async (req, res) => {
         // Callback: your phone is called first (a 2nd paid phone call).
         per_minute: r4(dest.rate + (cb?.rate || 0) + 2 * CALL_CONTROL_FEE),
         // Internet: the app calls over data, only the destination is a phone call.
-        per_minute_internet: r4(dest.rate + APP_LEG_COST + 2 * CALL_CONTROL_FEE),
+        per_minute_internet: r4(dest.rate + appLegCost() + 2 * CALL_CONTROL_FEE),
       });
     }
 
@@ -937,8 +1015,11 @@ function endLink(callId, reason, fromWs) {
   const l = links.get(callId); if (!l) return;
   links.delete(callId);
   setImmediate(broadcastGateways);
-  for (const w of [l.app, l.gw]) if (w !== fromWs) sendJson(w, { type: "link_hangup", callId, reason });
+  for (const w of [l.app, l.gw]) if (w && w !== fromWs) sendJson(w, { type: "link_hangup", callId, reason });
+  // Incoming SIM call nobody answered yet: stop it ringing on every phone of the account.
+  if (l.incoming && !l.app) for (const w of sockets) if (w !== fromWs && w !== l.gw && sameAcct(w, l.acct)) sendJson(w, { type: "link_hangup", callId, reason });
 }
+const sameAcct = (w, acct) => w.readyState === 1 && (w.acct || "_legacy") === (acct || "_legacy");
 setInterval(() => { // forget links that never got going (or were left behind) after 4h
   for (const [id, l] of links) if (Date.now() - l.at > 4 * 3600_000) endLink(id, "expired");
   broadcastGateways();
@@ -1032,6 +1113,28 @@ wss.on("connection", (ws) => {
       sendJson(ws, { type: "link_state", callId, state: "sent", gatewayId: gw.id, detail: `Asking ${gw.name}…` });
       broadcastGateways();
       console.log(`link ${callId.slice(0, 8)}: app -> gateway ${gw.id} (${to.slice(0, 4)}…)`);
+    } else if (m.type === "gw_incoming" && gwId) {
+      // A call is ringing on this SIM phone: ring the owner's other phones; the first to answer gets it.
+      const callId = String(m.callId || "").slice(0, 64);
+      if (!callId || links.has(callId)) return;
+      const g = onlineGateways.get(gwId);
+      links.set(callId, { app: null, gw: ws, gwId, at: Date.now(), incoming: true, acct: ws.acct });
+      const out = { type: "link_incoming", callId, from: String(m.from || "Unknown").slice(0, 40), gatewayId: gwId,
+        phone: g?.name || "SIM phone", sim: String(m.sim || "").slice(0, 40) };
+      let rang = 0;
+      for (const w of sockets) if (w !== ws && sameAcct(w, ws.acct)) { sendJson(w, out); rang++; }
+      if (!rang) { links.delete(callId); return sendJson(ws, { type: "link_hangup", callId, reason: "No other phone online" }); }
+      console.log(`incoming SIM call on ${gwId}: ringing ${rang} phone(s)`);
+      broadcastGateways();
+    } else if (m.type === "link_accept") {
+      const callId = String(m.callId || "");
+      const l = links.get(callId);
+      if (!l || !l.incoming || !sameAcct(ws, l.acct)) return sendJson(ws, { type: "link_hangup", callId, reason: "Call already ended" });
+      if (l.app && l.app !== ws) return sendJson(ws, { type: "link_hangup", callId, reason: "Answered on another phone" });
+      l.app = ws;
+      sendJson(l.gw, { type: "link_accept", callId });
+      for (const w of sockets) if (w !== ws && w !== l.gw && sameAcct(w, l.acct)) sendJson(w, { type: "link_hangup", callId, reason: "Answered on another phone" });
+      console.log(`incoming SIM call ${callId.slice(0, 8)} answered remotely`);
     } else if (m.type === "rtc" || m.type === "link_state" || m.type === "link_dtmf") {
       // Relay SDP/ICE and SIM call state to the other side of the link.
       const l = links.get(String(m.callId || "")); if (!l) return;
@@ -1048,7 +1151,8 @@ wss.on("connection", (ws) => {
     } else if (m.type === "link_hangup") {
       const callId = String(m.callId || "");
       const l = links.get(callId);
-      if (l && (ws === l.app || ws === l.gw)) endLink(callId, String(m.reason || "hung up").slice(0, 200), ws);
+      if (l && (ws === l.app || ws === l.gw || (l.incoming && !l.app && sameAcct(ws, l.acct))))
+        endLink(callId, String(m.reason || "hung up").slice(0, 200), ws);
     }
   });
   ws.on("close", () => {
