@@ -181,7 +181,7 @@ async function finishCost(req) {
     const cb = await rateFor(st.cb).catch(() => null);
     total += aMin * ((cb?.rate || 0) + CALL_CONTROL_FEE);
   } else {
-    total += aMin * (APP_LEG_COST + CALL_CONTROL_FEE);
+    total += aMin * (appLegCost() + CALL_CONTROL_FEE);
   }
   patchStatus(req, {
     cost: Math.round(total * 10000) / 10000,
@@ -301,7 +301,8 @@ function tooMany(ip) {
 
 // ---- Call rates (Telnyx public price list, refreshed daily) ----
 const CALL_CONTROL_FEE = 0.002; // Telnyx Voice API fee per minute, per call leg
-const APP_LEG_COST = 0.004;     // approx. per minute for the app's internet leg reaching your number
+// approx. per minute for the app's leg: tiny over a SIP address, more when it phones our number.
+const appLegCost = () => (sipDial ? 0.001 : 0.004);
 let rateCache = { at: 0, rows: [] };
 async function rateRows() {
   if (rateCache.rows.length && Date.now() - rateCache.at < 24 * 3600_000) return rateCache.rows;
@@ -412,11 +413,30 @@ export async function ensureAppCredential(credName = APP_CRED_NAME) {
   return appCred;
 }
 
+// Cheaper internet calls: the app reaches the Call Control app at a SIP address (internet only)
+// instead of phoning our own Telnyx number, which would add a phone-network leg and number charges.
+let sipDial = null; // "sip:pc@<sub>.sip.telnyx.com" once set up
+async function ensureSipDial() {
+  if (sipDial || env.DIRECT_SIP === "0") return sipDial;
+  const app = (await telnyxGet(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`)).data;
+  let sub = app?.inbound?.sip_subdomain;
+  if (!sub || app?.inbound?.sip_subdomain_receive_settings !== "only_my_connections") {
+    sub = sub || "pc" + crypto.createHash("sha256").update(`${env.TELNYX_CONNECTION_ID}|${env.APP_TOKEN}`).digest("hex").slice(0, 14);
+    // only_my_connections: strangers can't call this address, only our own app connection.
+    await telnyx(`/call_control_applications/${env.TELNYX_CONNECTION_ID}`,
+      { inbound: { ...(app?.inbound || {}), sip_subdomain: sub, sip_subdomain_receive_settings: "only_my_connections" } }, "PATCH");
+    console.log("internet calls now reach the server by SIP address (no phone-number leg)");
+  }
+  sipDial = `sip:pc@${sub}.sip.telnyx.com`;
+  return sipDial;
+}
+
 async function appLoginToken(role = "app") {
   const cred = role === "gateway" ? await ensureGatewayCredential() : await ensureAppCredential();
   const token = (await telnyxText(`/telephony_credentials/${cred.id}/token`)).trim().replace(/^"|"$/g, "");
-  // dial_number: the app places internet calls by calling this number (see X-Dial handling).
-  return { token, sip_username: cred.sip_username, dial_number: env.TELNYX_NUMBER };
+  // dial_number: where the app sends internet calls (see X-Dial handling). Falls back to our number.
+  const dial = await ensureSipDial().catch((e) => { console.warn("SIP address setup failed, using the phone number:", e.message); return null; });
+  return { token, sip_username: cred.sip_username, dial_number: dial || env.TELNYX_NUMBER };
 }
 
 function forwardToPhone(id, fwd) {
@@ -768,7 +788,7 @@ export const server = http.createServer(async (req, res) => {
         // Callback: your phone is called first (a 2nd paid phone call).
         per_minute: r4(dest.rate + (cb?.rate || 0) + 2 * CALL_CONTROL_FEE),
         // Internet: the app calls over data, only the destination is a phone call.
-        per_minute_internet: r4(dest.rate + APP_LEG_COST + 2 * CALL_CONTROL_FEE),
+        per_minute_internet: r4(dest.rate + appLegCost() + 2 * CALL_CONTROL_FEE),
       });
     }
 
