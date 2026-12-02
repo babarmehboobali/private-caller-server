@@ -89,6 +89,11 @@ export async function ownedCallerIds(force = false) {
 }
 
 const hangup = (id) => telnyx(`/calls/${id}/actions/hangup`, {}).catch(() => {});
+const earlyA = new Map(); // app call left unanswered while the destination rings -> req id
+// End a call that may still be unanswered (reject) or answered (hangup).
+const endCall = (id) => earlyA.has(id)
+  ? telnyx(`/calls/${id}/actions/reject`, { cause: "USER_BUSY" }).catch(() => hangup(id))
+  : hangup(id);
 
 export function verifyTelnyx(rawBody, sigB64, ts, publicKeyB64, now = Date.now()) {
   if (!sigB64 || !ts) return false;
@@ -511,6 +516,34 @@ async function onEvent(evt) {
       const appReq = REQ_RE.test(hdr["x-req"] || "") ? hdr["x-req"] : "";
       const gw = gwLink ? { priv: cid === "gw-private", sim: Number.parseInt(hdr["x-gw-sim"] || "-1", 10) || -1 } : null;
       setStatus(appReq, "dialing", "", { kind: gw ? "gateway" : "internet", dest, aId: id });
+      if (!gw && env.EARLY_ANSWER !== "1") {
+        // No charge for unanswered calls: leave the app's call unanswered, ring the destination first,
+        // and answer + bridge only when they pick up (see role "b" with early).
+        const isPrivate = cid === "private";
+        const lcr = lcrRoute(dest);
+        try {
+          const b = await telnyx("/calls", {
+            connection_id: env.TELNYX_CONNECTION_ID,
+            to: lcr ? lcr.to : dest,
+            ...(lcr?.auth || {}),
+            from: isPrivate ? env.TELNYX_NUMBER : cid,
+            privacy: isPrivate ? "id" : "none",
+            timeout_secs: 45,
+            client_state: b64({ role: "b", req: appReq, rec: hdr["x-rec"] === "1", a: id, early: true }),
+          });
+          started.set(b.call_control_id, Date.now());
+          peers.set(id, b.call_control_id);
+          peers.set(b.call_control_id, id);
+          earlyA.set(id, appReq);
+          console.log("dialing destination before answering the app (unanswered calls cost nothing)");
+        } catch (e) {
+          console.error("Dial B failed:", e.message);
+          setStatus(appReq, "failed", "dial_failed", { end: Date.now() });
+          earlyA.set(id, appReq);
+          await endCall(id);
+        }
+        return;
+      }
       await telnyx(`/calls/${id}/actions/answer`, { client_state: b64({ role: "a", dest, cid, app: true, req: appReq, rec: hdr["x-rec"] === "1", gw }) })
         .catch((e) => { console.error("answer failed:", e.message); return hangup(id); });
       return;
@@ -623,6 +656,24 @@ async function onEvent(evt) {
   } else if (type === "call.speak.ended") {
     if (ending.delete(id)) await hangup(id);
     else if (waiting.has(id)) await ringback(id).catch((e) => console.error("ringback failed:", e.message));
+  } else if (type === "call.answered" && state?.role === "b" && state.early) {
+    // Destination picked up: now answer the app's call; the bridge follows on its call.answered.
+    const a = peers.get(id);
+    setStatus(state.req, "answered", "", { bAns: Date.now() });
+    if (!a) return hangup(id);
+    await telnyx(`/calls/${a}/actions/answer`, { client_state: b64({ role: "a", early: true, b: id, req: state.req, rec: !!state.rec }) })
+      .catch((e) => { console.error("answer app failed:", e.message); return Promise.all([hangup(a), hangup(id)]); });
+  } else if (type === "call.answered" && state?.role === "a" && state.early) {
+    earlyA.delete(id);
+    patchStatus(state.req, { aAns: Date.now() });
+    await telnyx(`/calls/${id}/actions/bridge`, { call_control_id: state.b })
+      .then(() => console.log("bridged app and destination"))
+      .catch((e) => { console.error("bridge failed:", e.message); return Promise.all([hangup(id), hangup(state.b)]); });
+    if (state.rec) {
+      await telnyx(`/calls/${id}/actions/record_start`, { format: "mp3", channels: "dual", play_beep: false })
+        .then(() => { patchStatus(state.req, { recording: true }); console.log("recording started"); })
+        .catch((e) => console.error("record_start failed:", e.message));
+    }
   } else if (type === "call.answered" && (state?.role === "b" || state?.role === "inapp")) {
     const a = peers.get(id);
     if (a && waiting.delete(a)) await stopAudio(a); // bridged now: stop the ringing tone
@@ -636,6 +687,13 @@ async function onEvent(evt) {
       }
     }
   } else if (type === "call.hangup") {
+    if (earlyA.has(id)) {
+      // App hung up (or was rejected) before the destination answered: nothing was billed on this leg.
+      const r = earlyA.get(id);
+      earlyA.delete(id);
+      setStatus(r, "ended", p.hangup_cause || "", { end: Date.now() });
+      finishCost(r).catch(() => {});
+    }
     if (state?.role === "b") {
       const cur = callStatus.get(state.req);
       setStatus(state.req, cur?.state === "answered" ? "ended" : "failed", p.hangup_cause || "", { bEnd: Date.now() });
@@ -668,7 +726,7 @@ async function onEvent(evt) {
         await say(other, failText(p.hangup_cause)).catch(() => { ending.delete(other); return hangup(other); });
         setTimeout(() => { if (ending.delete(other)) hangup(other); }, 12_000).unref();
       } else {
-        await hangup(other);
+        await endCall(other);
       }
     }
   }

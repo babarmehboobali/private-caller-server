@@ -277,3 +277,36 @@ test('per-device sessions: remove a phone from My phones, lock after repeated wr
   for (let i = 0; i < 10; i++) await post('/api/auth/login', { username: 'fam', password: 'wrong99' });
   assert.equal((await post('/api/auth/login', { username: 'fam', password: 'pass123' })).status, 429);
 });
+
+test('internet call from app: not answered until destination answers; rejected if they never do', async () => {
+  const hook = (payload) => api('/webhooks/telnyx', { data: { event_type: payload.t, payload: payload.p } });
+  const dest = '+923001234567', cid = 'private';
+  const sig = crypto.createHmac('sha256', process.env.APP_TOKEN).update(`${dest}|${cid}`).digest('hex');
+  const b64s = (o) => Buffer.from(JSON.stringify(o)).toString('base64');
+  const headers = [{ name: 'X-Dial', value: dest }, { name: 'X-Cid', value: cid }, { name: 'X-Auth', value: sig }, { name: 'X-Req', value: 'req-early-0001' }];
+
+  // 1) answered path
+  requests.length = 0;
+  await hook({ t: 'call.initiated', p: { call_control_id: 'app-leg-1', direction: 'incoming', from: 'sip:x', custom_headers: headers } });
+  assert.ok(!requests.some((r) => r.url.includes('/calls/app-leg-1/actions/answer')), 'app leg must not be answered yet');
+  const dial = requests.find((r) => r.url.endsWith('/calls') && r.body?.to === dest);
+  assert.ok(dial, 'destination dialed'); assert.equal(dial.body.privacy, 'id');
+  const bId = `mock-leg-${requests.indexOf(dial) + 1}`;
+  await hook({ t: 'call.answered', p: { call_control_id: bId, client_state: b64s({ role: 'b', req: 'req-early-0001', a: 'app-leg-1', early: true }) } });
+  assert.ok(requests.some((r) => r.url.includes('/calls/app-leg-1/actions/answer')), 'app leg answered after destination');
+  await hook({ t: 'call.answered', p: { call_control_id: 'app-leg-1', client_state: b64s({ role: 'a', early: true, b: bId, req: 'req-early-0001' }) } });
+  const br = requests.find((r) => r.url.includes('/calls/app-leg-1/actions/bridge'));
+  assert.equal(br?.body.call_control_id, bId);
+
+  // 2) never answered: app leg rejected, never answered
+  requests.length = 0;
+  headers[3].value = 'req-early-0002';
+  await hook({ t: 'call.initiated', p: { call_control_id: 'app-leg-2', direction: 'incoming', from: 'sip:x', custom_headers: headers } });
+  const dial2 = requests.find((r) => r.url.endsWith('/calls') && r.body?.to === dest);
+  const b2 = `mock-leg-${requests.indexOf(dial2) + 1}`;
+  await hook({ t: 'call.hangup', p: { call_control_id: b2, hangup_cause: 'timeout', client_state: b64s({ role: 'b', req: 'req-early-0002', a: 'app-leg-2', early: true }) } });
+  assert.ok(requests.some((r) => r.url.includes('/calls/app-leg-2/actions/reject')), 'app leg rejected');
+  assert.ok(!requests.some((r) => r.url.includes('/calls/app-leg-2/actions/answer')), 'never answered');
+  const st = await api('/api/call-status?req=req-early-0002');
+  assert.equal(st.body.state, 'failed');
+});
