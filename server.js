@@ -1015,8 +1015,11 @@ function endLink(callId, reason, fromWs) {
   const l = links.get(callId); if (!l) return;
   links.delete(callId);
   setImmediate(broadcastGateways);
-  for (const w of [l.app, l.gw]) if (w !== fromWs) sendJson(w, { type: "link_hangup", callId, reason });
+  for (const w of [l.app, l.gw]) if (w && w !== fromWs) sendJson(w, { type: "link_hangup", callId, reason });
+  // Incoming SIM call nobody answered yet: stop it ringing on every phone of the account.
+  if (l.incoming && !l.app) for (const w of sockets) if (w !== fromWs && w !== l.gw && sameAcct(w, l.acct)) sendJson(w, { type: "link_hangup", callId, reason });
 }
+const sameAcct = (w, acct) => w.readyState === 1 && (w.acct || "_legacy") === (acct || "_legacy");
 setInterval(() => { // forget links that never got going (or were left behind) after 4h
   for (const [id, l] of links) if (Date.now() - l.at > 4 * 3600_000) endLink(id, "expired");
   broadcastGateways();
@@ -1110,6 +1113,28 @@ wss.on("connection", (ws) => {
       sendJson(ws, { type: "link_state", callId, state: "sent", gatewayId: gw.id, detail: `Asking ${gw.name}…` });
       broadcastGateways();
       console.log(`link ${callId.slice(0, 8)}: app -> gateway ${gw.id} (${to.slice(0, 4)}…)`);
+    } else if (m.type === "gw_incoming" && gwId) {
+      // A call is ringing on this SIM phone: ring the owner's other phones; the first to answer gets it.
+      const callId = String(m.callId || "").slice(0, 64);
+      if (!callId || links.has(callId)) return;
+      const g = onlineGateways.get(gwId);
+      links.set(callId, { app: null, gw: ws, gwId, at: Date.now(), incoming: true, acct: ws.acct });
+      const out = { type: "link_incoming", callId, from: String(m.from || "Unknown").slice(0, 40), gatewayId: gwId,
+        phone: g?.name || "SIM phone", sim: String(m.sim || "").slice(0, 40) };
+      let rang = 0;
+      for (const w of sockets) if (w !== ws && sameAcct(w, ws.acct)) { sendJson(w, out); rang++; }
+      if (!rang) { links.delete(callId); return sendJson(ws, { type: "link_hangup", callId, reason: "No other phone online" }); }
+      console.log(`incoming SIM call on ${gwId}: ringing ${rang} phone(s)`);
+      broadcastGateways();
+    } else if (m.type === "link_accept") {
+      const callId = String(m.callId || "");
+      const l = links.get(callId);
+      if (!l || !l.incoming || !sameAcct(ws, l.acct)) return sendJson(ws, { type: "link_hangup", callId, reason: "Call already ended" });
+      if (l.app && l.app !== ws) return sendJson(ws, { type: "link_hangup", callId, reason: "Answered on another phone" });
+      l.app = ws;
+      sendJson(l.gw, { type: "link_accept", callId });
+      for (const w of sockets) if (w !== ws && w !== l.gw && sameAcct(w, l.acct)) sendJson(w, { type: "link_hangup", callId, reason: "Answered on another phone" });
+      console.log(`incoming SIM call ${callId.slice(0, 8)} answered remotely`);
     } else if (m.type === "rtc" || m.type === "link_state" || m.type === "link_dtmf") {
       // Relay SDP/ICE and SIM call state to the other side of the link.
       const l = links.get(String(m.callId || "")); if (!l) return;
@@ -1126,7 +1151,8 @@ wss.on("connection", (ws) => {
     } else if (m.type === "link_hangup") {
       const callId = String(m.callId || "");
       const l = links.get(callId);
-      if (l && (ws === l.app || ws === l.gw)) endLink(callId, String(m.reason || "hung up").slice(0, 200), ws);
+      if (l && (ws === l.app || ws === l.gw || (l.incoming && !l.app && sameAcct(ws, l.acct))))
+        endLink(callId, String(m.reason || "hung up").slice(0, 200), ws);
     }
   });
   ws.on("close", () => {

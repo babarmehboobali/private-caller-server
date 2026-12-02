@@ -310,3 +310,43 @@ test('internet call from app: not answered until destination answers; rejected i
   const st = await api('/api/call-status?req=req-early-0002');
   assert.equal(st.body.state, 'failed');
 });
+
+test('incoming SIM call: rings other phones, first to answer gets it, others stop ringing; caller hang-up stops ringing', async () => {
+  const { WebSocket } = await import('ws');
+  const url = base.replace('http', 'ws') + '/ws';
+  const auth = { Authorization: `Bearer ${process.env.APP_TOKEN}` };
+  const open = () => new Promise((resolve, reject) => {
+    const w = new WebSocket(url, { headers: auth }); const inbox = [];
+    w.on('message', (d) => inbox.push(JSON.parse(String(d)))); w.on('open', () => resolve({ w, inbox })); w.on('error', reject);
+  });
+  const waitFor = async (box, pred) => {
+    for (let i = 0; i < 200; i++) { const m = box.inbox.find(pred); if (m) return m; await new Promise(r => setTimeout(r, 10)); }
+    throw new Error('timeout');
+  };
+  const gw = await open(); gw.w.send(JSON.stringify({ type: 'gw_register', id: 'gw-home', name: 'Home', sims: [] }));
+  await waitFor(gw, (m) => m.type === 'gw_registered');
+  const a = await open(), b = await open();
+  await new Promise(r => setTimeout(r, 50));
+
+  gw.w.send(JSON.stringify({ type: 'gw_incoming', callId: 'in-1', from: '+923331112222', sim: 'Jazz' }));
+  const ringA = await waitFor(a, (m) => m.type === 'link_incoming' && m.callId === 'in-1');
+  await waitFor(b, (m) => m.type === 'link_incoming' && m.callId === 'in-1');
+  assert.equal(ringA.from, '+923331112222'); assert.equal(ringA.phone, 'Home');
+  a.w.send(JSON.stringify({ type: 'link_accept', callId: 'in-1' }));
+  await waitFor(gw, (m) => m.type === 'link_accept' && m.callId === 'in-1');
+  assert.match((await waitFor(b, (m) => m.type === 'link_hangup' && m.callId === 'in-1')).reason, /another phone/);
+  b.w.send(JSON.stringify({ type: 'link_accept', callId: 'in-1' })); // too late
+  await waitFor(b, (m) => m.type === 'link_hangup' && m.callId === 'in-1' && /another phone/.test(m.reason));
+  a.w.send(JSON.stringify({ type: 'rtc', callId: 'in-1', kind: 'offer', sdp: 'v=0' }));
+  assert.equal((await waitFor(gw, (m) => m.type === 'rtc' && m.callId === 'in-1')).sdp, 'v=0');
+  a.w.send(JSON.stringify({ type: 'link_hangup', callId: 'in-1', reason: 'Ended' }));
+  await waitFor(gw, (m) => m.type === 'link_hangup' && m.callId === 'in-1');
+
+  // Caller gives up before anyone answers: every phone stops ringing.
+  gw.w.send(JSON.stringify({ type: 'gw_incoming', callId: 'in-2', from: '+923331112222' }));
+  await waitFor(a, (m) => m.type === 'link_incoming' && m.callId === 'in-2');
+  gw.w.send(JSON.stringify({ type: 'link_hangup', callId: 'in-2', reason: 'Caller hung up' }));
+  await waitFor(a, (m) => m.type === 'link_hangup' && m.callId === 'in-2');
+  await waitFor(b, (m) => m.type === 'link_hangup' && m.callId === 'in-2');
+  gw.w.close(); a.w.close(); b.w.close();
+});
